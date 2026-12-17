@@ -10,6 +10,7 @@ Start with the [project README](../README.md) for a quick install, then use thes
 - [LLM Providers](llm-providers.md) - Claude Code wrapper, Ollama (local/cloud), OpenRouter, recommended models, pricing, and [running without an LLM](llm-providers.md#running-without-an-llm)
 - [Transcription](transcription.md) - Parakeet (recommended) and faster-whisper backends, choosing between them, GPU compute types, remote APIs (whisper.cpp, Groq, OpenAI, OpenRouter), language, timeouts
 - [Finding Feeds & Usage](feeds-and-usage.md) - podcast search, finding RSS feeds, Audiobookshelf
+- [Pocket Casts Android](pocket-casts-android.md) - a standalone Pocket Casts build that plays MinusPod's ad-free audio, transcripts, and chapters
 - [Web Interface](web-interface.md) - the management UI, ad editor workflow, screenshots
 - [How It Works & Detection Pipeline](how-it-works.md) - the transcription -> detection -> cut pipeline, verification pass, sliding windows, processing queue, validation, pattern learning, audio analysis
 - [Episode Processing Workflows](workflows.md) - visual map of the pipeline, the five processing modes, re-runs, and failure paths

@@ -25,6 +25,10 @@ docs:
   feeds-and-usage:
     title: "How to find podcast feeds and add them to MinusPod"
     description: "Use the built-in podcast search, find a show's RSS feed yourself, and use MinusPod with Audiobookshelf."
+
+  pocket-casts-android:
+    title: "Pocket Casts Android with MinusPod audio"
+    description: "A standalone Pocket Casts build that plays MinusPod's ad-free audio, transcripts, and chapters on Android, with patches maintained upstream."
   web-interface:
     title: "The MinusPod web interface and ad editor"
     description: "A tour of the management UI: dashboard, queue, detected ads, waveform ad editor, review, patterns, search, stats and settings, with screenshots."

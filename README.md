@@ -118,6 +118,8 @@ https://github.com/user-attachments/assets/8a997cba-20a1-40aa-b437-058d57306f45
 
 The [full docs index](https://docs.minuspod.app/) covers the rest: audio cues, AdSieve (Beta), Pattern Cleanup, System One, failover, local feeds, YouTube feeds, download history, configuration import and export, deployment, releasing, and the [LLM benchmark report](https://docs.minuspod.app/benchmarks/llm/results/).
 
+A standalone [Pocket Casts Android](docs/pocket-casts-android.md) build plays MinusPod's ad-free audio, transcripts, and chapters on Android. The patches live in [pupontech/pocket-casts-patches](https://github.com/pupontech/pocket-casts-patches), where they stay tested against upstream Pocket Casts.
+
 ## Contributing
 
 Bug reports, feature requests, and pull requests are welcome. Open an issue first for larger changes so we can agree on the approach. See the [contributor guide](https://docs.minuspod.app/contributing/) for development setup, build instructions, and tests. Ad pattern pull requests are closed; benchmark results through [Benchmark Contributing](https://docs.minuspod.app/benchmarks/llm/contributing/). Fork-derived features and community bug reports are credited in the CHANGELOG entry that ships them.

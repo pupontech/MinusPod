@@ -37,6 +37,9 @@ http://your-server:8000/your-feed-slug
 
 The feed URL is shown in the web UI and can be copied to clipboard.
 
+For Pocket Casts on Android, a standalone build plays MinusPod's ad-free
+audio, transcripts, and chapters directly; see [Pocket Casts Android](pocket-casts-android.md).
+
 ### Audiobookshelf
 
 If using [Audiobookshelf](https://www.audiobookshelf.org/) as your podcast client, its SSRF protection will block requests to MinusPod when running on a local/private network. Add your MinusPod hostname or IP to Audiobookshelf's whitelist:
