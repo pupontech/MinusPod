@@ -111,7 +111,7 @@ function AudioSection({
             <span className="text-sm font-medium text-foreground">Audio leveling (loudness normalization)</span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground ml-14">
-            Even out quiet and loud passages.
+            Even out quiet and loud passages. A feed can override this on its Feed settings tab.
           </p>
         </div>
 
@@ -197,7 +197,7 @@ function AudioSection({
             <span className="text-sm text-muted-foreground">MB (minimum 1)</span>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
-            Largest audio file Add episode and Import accept. A reverse proxy or Cloudflare in front of the server may cap uploads lower.
+            Largest file Add episode and Import accept. A reverse proxy or Cloudflare may cap uploads lower.
           </p>
         </div>
       </div>

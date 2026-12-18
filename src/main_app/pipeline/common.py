@@ -8,7 +8,7 @@ import tempfile
 from contextlib import contextmanager
 import requests
 import requests.exceptions
-from cancel import _check_cancel
+from cancel import ProcessingHardTimeout, _check_cancel
 
 from config import (
     MIN_CUT_CONFIDENCE, ALLOWED_AUDIO_BITRATES, ALLOWED_AUDIO_ENCODER_COMPRESSION_LEVELS,
@@ -22,7 +22,7 @@ from llm_client import (
 import run_context
 from transcriber import CDN_REFUSED_PREFIX
 from utils.errors import (
-    AudioNotReadyError, AudioTooLargeError,
+    AudioNotReadyError, AudioTooLargeError, HelperCrashedError,
     LocalTranscriptionUnavailableError, ModelLoadError, ServiceUnavailableError,
     TranscriptionRejectedError, YouTubeAccessBlockedError, YouTubeVideoUnavailableError,
 )
@@ -96,6 +96,41 @@ def resolve_audio_encode_settings() -> tuple[str, str]:
     return bitrate, compression_level
 
 
+def resolve_output_settings(slug, podcast=None):
+    """AudioProcessor kwargs for one feed plus whether leveling is on; the full pipeline and recut both use it."""
+    bitrate, compression_level = resolve_audio_encode_settings()
+    audio_output = db.resolve_audio_output(slug, podcast=podcast)
+    normalize_enabled = db.resolve_audio_normalize(slug, podcast=podcast)
+    if normalize_enabled:
+        audio_output['mp3_stream_copy_enabled'] = False
+    return dict(bitrate=bitrate, compression_level=compression_level, **audio_output), normalize_enabled
+
+
+def apply_loudness_leveling(slug, episode_id, processor, enabled, processed_path,
+                            run_stats=None, cancel_event=None):
+    """Optional second ffmpeg pass on the final cut audio; a failed pass keeps the un-normalized file."""
+    if run_stats is not None:
+        run_stats['normalization_skipped'] = not enabled
+    if enabled:
+        intensity = db.get_setting('audio_normalize_intensity') or 'normal'
+        with _measure_run_stage('normalization'):
+            normalized_path = processor.normalize_audio(processed_path, intensity=intensity)
+        if normalized_path:
+            if os.path.exists(processed_path):
+                try:
+                    os.unlink(processed_path)
+                except OSError as e:
+                    audio_logger.warning(
+                        f"[{slug}:{episode_id}] Failed to remove pre-normalize file: {e}")
+            processed_path = normalized_path
+            audio_logger.info(f"[{slug}:{episode_id}] Applied audio normalization ({intensity})")
+        else:
+            audio_logger.warning(
+                f"[{slug}:{episode_id}] Normalize pass failed, keeping un-normalized output")
+    _check_cancel(cancel_event, slug, episode_id)
+    return processed_path
+
+
 _CDN_TRANSIENT_PATTERNS = (
     'cdn not ready', 'cdn timeout', 'cdn server error', 'cdn check failed', 'cdn blocked',
 )
@@ -119,6 +154,10 @@ def is_transient_error(error: Exception) -> bool:
     Delegates LLM API classification to llm_client.is_retryable_error(), then
     checks network, OOM, CDN and audio-format errors.
     """
+    # Typed before any message pattern: their text may mention words the patterns read as permanent.
+    if isinstance(error, (ProcessingHardTimeout, HelperCrashedError)):
+        return True
+
     # Unconfigured model is operator-fixable but never self-resolves on retry.
     if isinstance(error, ModelNotConfiguredError):
         return False
@@ -266,6 +305,14 @@ def _refresh_rss_for_slug(slug, episode_id):
         rebuild_recents()
     except Exception as cache_err:
         audio_logger.warning(f"[{slug}:{episode_id}] Failed to regenerate RSS cache: {cache_err}")
+
+
+def record_file_size(run_stats, key, path):
+    """Stamp a file's byte size into run_stats[key]; a missing file leaves it unset."""
+    try:
+        run_stats[key] = os.path.getsize(path)
+    except (OSError, TypeError):
+        pass
 
 
 def _copy_retained_original_to_temp(original_path):

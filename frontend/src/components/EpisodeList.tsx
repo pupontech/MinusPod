@@ -1,7 +1,7 @@
 import { ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Episode } from '../api/types';
-import { isFailedStatus } from '../utils/episodeStatus';
+import { isFailedStatus, isPassthroughEpisode } from '../utils/episodeStatus';
 import { stripHtml } from '../utils/stripHtml';
 import { formatDate, formatDurationHoursMinutes } from '../utils/format';
 import Artwork from './Artwork';
@@ -10,6 +10,7 @@ import Checkbox from './Checkbox';
 import { isActionBlocked } from '../utils/processingStage';
 import { sponsorBlockLabel } from '../utils/sponsorBlock';
 import StatusBadge from './StatusBadge';
+import AudioRemovedBadge, { showAudioRemoved } from './AudioRemovedBadge';
 import { focusRing } from './fieldStyles';
 import { badgeBase, tint } from './badgeStyles';
 
@@ -166,7 +167,7 @@ function EpisodeRow({
                 awaiting approval
               </span>
             )}
-            {episode.passthroughEnabled && (
+            {isPassthroughEpisode(episode) && (
               <span
                 className={`${badgeBase} ${tint.neutral}`}
                 title="Served unmodified; ad processing is skipped for this episode"
@@ -188,6 +189,7 @@ function EpisodeRow({
               className={failureReason ? 'cursor-help' : undefined}
               title={failureReason}
             />
+            {showAudioRemoved(episode) && <AudioRemovedBadge />}
           </div>
         </div>
       </Link>

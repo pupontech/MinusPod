@@ -434,6 +434,7 @@ class PodcastMixin:
         'cue_snap_confidence_override',
         'cue_snap_lead_override',
         'cue_snap_lag_override',
+        'cue_block_reach_override',
     )
 
     # Boundary-snap opt-in flags (NULL/0 = off, 1 = on; no global to inherit).
@@ -486,11 +487,12 @@ class PodcastMixin:
         return float(val) if val is not None else None
 
     def create_podcast(self, slug: str, source_url: str, title: str = None,
-                        feed_type: str = 'subscribed', conn=None) -> int:
+                        feed_type: str = 'subscribed', conn=None,
+                        backfill_pending: bool = False) -> int:
         """Create a new podcast. Returns podcast ID.
 
         New feeds get own_episode_guids=1 (#598). feed_type is immutable after
-        creation (not in update_podcast's whitelist).
+        creation (not in update_podcast's whitelist). backfill_pending marks a feed added through the add flow.
         """
         own_conn = conn is None
         if own_conn:
@@ -498,10 +500,11 @@ class PodcastMixin:
         cursor = conn.execute(
             """INSERT INTO podcasts
                (slug, source_url, title, own_episode_guids, feed_type,
-                skip_second_pass, differential_fetch_mode)
-               VALUES (?, ?, ?, 1, ?, NULL, NULL)""",
-            (slug, source_url, title, feed_type)
+                skip_second_pass, differential_fetch_mode, backfill_pending)
+               VALUES (?, ?, ?, 1, ?, NULL, NULL, ?)""",
+            (slug, source_url, title, feed_type, int(backfill_pending))
         )
+        self.bump_gpodder_change(conn)
         if own_conn:
             conn.commit()
         return cursor.lastrowid
@@ -524,12 +527,12 @@ class PodcastMixin:
                 'title', 'description', 'artwork_url', 'artwork_cached',
                 'last_checked_at', 'last_refresh_attempt_at',
                 'source_url', 'network_id', 'dai_platform', 'dai_platform_hint', 'source_guid', 'source_guid_status',
-                'network_id_override', 'dai_platform_override', 'audio_analysis_override', 'auto_process_override',
+                'network_id_override', 'dai_platform_override', 'audio_analysis_override', 'auto_process_override', 'abs_sync_excluded', 'backfill_pending',
                 'auto_process_max_age_hours_override',
                 'language_override', 'download_user_agent_override', 'feed_user_agent_override',
                 'title_override', 'description_override', 'detection_notes', 'detection_mode', 'chapter_notes',
-                'chapters_mode', 'chapters_in_notes', 'review_links_in_notes',
-                'show_notes_chapters', 'own_episode_guids',
+                'chapters_mode', 'chapters_in_notes', 'review_links_in_notes', 'processing_summary_in_notes',
+                'use_publisher_assets', 'show_notes_chapters', 'own_episode_guids',
                 'cue_template_score_override',
                 *self._CUE_OVERRIDE_COLS,
                 *self._SNAP_FLAG_COLS,
@@ -558,6 +561,7 @@ class PodcastMixin:
                 'low_ad_yield_action', 'episode_logs',
                 'retention_days_override', 'keep_original_audio_override',
                 'audio_replacement_sound_override', 'audio_mp3_stream_copy_override',
+                'audio_normalize_override', 'vad_gap_cut_speechless_override',
                 'p20_channel_json', 'author', 'explicit', 'categories',
                 'artwork_failure_state',
                 'youtube_source_kind', 'youtube_source_id', 'youtube_include_shorts',
@@ -674,9 +678,17 @@ class PodcastMixin:
             "DELETE FROM auto_process_queue WHERE podcast_id IN "
             "(SELECT id FROM podcasts WHERE slug = ?)", (slug,))
 
+        # An excluded feed's Audiobookshelf entry is not ours to remove: forget it with the feed.
+        for table in ('abs_podcasts', 'abs_pushed'):
+            conn.execute(
+                f"DELETE FROM {table} WHERE slug = ? AND EXISTS "  # noqa: S608
+                "(SELECT 1 FROM podcasts WHERE slug = ? AND abs_sync_excluded = 1)", (slug, slug))
+
         cursor = conn.execute(
             "DELETE FROM podcasts WHERE slug = ?", (slug,)
         )
+        if cursor.rowcount > 0:
+            self.bump_gpodder_change(conn)
         if commit:
             conn.commit()
         return cursor.rowcount > 0
@@ -814,6 +826,17 @@ class PodcastMixin:
         per_feed = podcast.get('keep_original_audio_override') if podcast else None
         global_keep = (self.get_setting('keep_original_audio') or 'true').lower() != 'false'
         return effective_keep_original(per_feed, global_keep)
+
+    def resolve_audio_normalize(self, slug: str, podcast: dict | None = None) -> bool:
+        """Audio leveling for one feed: per-feed override if non-NULL, else the global setting."""
+        return self.resolve_feed_bool(
+            slug, 'audio_normalize_override', 'audio_normalize_enabled', podcast)
+
+    def resolve_vad_gap_cut_speechless_adjacent(self, slug: str,
+                                                podcast: dict | None = None) -> bool:
+        """Cut speech-free gaps next to ads: per-feed override if non-NULL, else the global setting."""
+        return self.resolve_feed_bool(
+            slug, 'vad_gap_cut_speechless_override', 'vad_gap_cut_speechless_adjacent', podcast)
 
     def resolve_audio_output(self, slug: str, podcast: dict | None = None) -> dict:
         """Resolve sound and stream-copy choices for one feed."""

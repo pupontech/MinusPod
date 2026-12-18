@@ -9,6 +9,7 @@ _test_data_dir = bootstrap('session_revocation_test_', secret_key='session-revoc
 
 import database
 from api import limiter
+from api.auth_state import ensure_generated_setup_token
 from main_app import app
 
 
@@ -78,7 +79,7 @@ def test_required_auth_blocks_remote_passwordless_api(monkeypatch):
     blocked = client.put(
         '/api/v1/auth/password',
         json={'newPassword': NEW_PASSWORD},
-        environ_base={'REMOTE_ADDR': '203.0.113.10'},
+        environ_base={'REMOTE_ADDR': '93.184.216.34'},
     )
 
     assert blocked.status_code == 403
@@ -96,7 +97,7 @@ def test_setup_token_allows_remote_first_password(monkeypatch):
         '/api/v1/auth/password',
         json={'newPassword': NEW_PASSWORD},
         headers={'X-MinusPod-Setup-Token': 'one-time-setup-token'},
-        environ_base={'REMOTE_ADDR': '203.0.113.10'},
+        environ_base={'REMOTE_ADDR': '93.184.216.34'},
     )
 
     assert response.status_code == 200
@@ -107,9 +108,9 @@ def test_setup_token_allows_remote_first_password(monkeypatch):
     ('127.0.0.1', None, 200),
     ('172.21.0.1', None, 403),
     ('172.21.0.1', 'tok-123', 200),
-    ('203.0.113.10', None, 403),
-    ('203.0.113.10', 'tok-123', 200),
-    ('203.0.113.10', 'wrong', 403),
+    ('93.184.216.34', None, 403),
+    ('93.184.216.34', 'tok-123', 200),
+    ('93.184.216.34', 'wrong', 403),
 ])
 def test_setup_token_is_required_for_non_loopback_peers(monkeypatch, required, peer, header, status):
     db = database.Database()
@@ -145,12 +146,14 @@ def test_required_auth_reports_passwordless_instance_as_locked(monkeypatch):
     db = database.Database()
     db.set_setting('app_password', '')
     monkeypatch.setenv('MINUSPOD_REQUIRE_AUTH', 'true')
+    ensure_generated_setup_token(db)
     client = app.test_client()
 
     status = client.get('/api/v1/auth/status').get_json()
 
     assert status == {'passwordSet': False, 'authenticated': False,
-                      'setupRequired': True, 'setupAccess': 'none'}
+                      'setupRequired': True, 'setupAccess': 'none',
+                      'setupTokenSource': 'generated', 'setupComplete': None}
     assert client.post('/api/v1/auth/login', json={'password': ''}).status_code == 503
 
 
@@ -176,7 +179,7 @@ def test_setup_token_rejects_non_ascii_without_server_error(monkeypatch):
         '/api/v1/auth/password',
         json={'newPassword': NEW_PASSWORD},
         headers={'X-MinusPod-Setup-Token': 'snowman-\u2603'},
-        environ_base={'REMOTE_ADDR': '203.0.113.10'},
+        environ_base={'REMOTE_ADDR': '93.184.216.34'},
     )
 
     assert response.status_code == 403

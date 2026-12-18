@@ -6,6 +6,7 @@ import {
 import TabPanelCard from '../../components/TabPanelCard';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import { useThemeColors } from '../../hooks/useThemeColors';
+import { useChartTooltipStyle } from '../../hooks/useChartTooltipStyle';
 import { getAdDistribution } from '../../api/feeds';
 import { formatElapsed, formatPercent } from '../../utils/format';
 import type { AdDistribution, AdDistributionZone } from '../../api/types';
@@ -29,6 +30,7 @@ function zoneTime(center: number, medianSeconds: number): string {
 
 function PanelBody({ data }: { data: AdDistribution }) {
   const theme = useThemeColors();
+  const tooltipStyle = useChartTooltipStyle();
   const { episodesConsidered, medianDurationSeconds, totalEvents, buckets, bucketCount, zones } = data;
 
   const chartData = useMemo(() => {
@@ -50,8 +52,7 @@ function PanelBody({ data }: { data: AdDistribution }) {
   if (episodesConsidered === 0) {
     return (
       <p className="text-sm text-muted-foreground">
-        No processed episodes yet. Once it has some, the chart shows where in
-        each episode ads have been cut.
+        No processed episodes yet. The chart will show where ads are cut.
       </p>
     );
   }
@@ -95,14 +96,8 @@ function PanelBody({ data }: { data: AdDistribution }) {
               axisLine={false}
             />
             <Tooltip
-              cursor={{ fill: theme.border, opacity: 0.3 }}
-              contentStyle={{
-                backgroundColor: theme.card,
-                border: `1px solid ${theme.border}`,
-                borderRadius: 8,
-                fontSize: 12,
-                color: theme.foreground,
-              }}
+              {...tooltipStyle}
+              contentStyle={{ ...tooltipStyle.contentStyle, fontSize: 12 }}
               labelFormatter={(_label, payload) => payload?.[0]?.payload?.range ?? ''}
               formatter={(value) => {
                 const n = Number(value);
@@ -143,8 +138,8 @@ function PanelBody({ data }: { data: AdDistribution }) {
         </div>
       ) : (
         <p className="text-xs text-muted-foreground">
-          No consistent ad-break zone yet. Zones appear once enough recent
-          episodes put an ad at the same point.
+          No consistent ad-break zone yet. Zones appear once recent
+          episodes put ads at the same point.
         </p>
       )}
     </div>

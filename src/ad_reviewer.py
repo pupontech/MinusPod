@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 from collections.abc import Callable
 
-from cancel import CANCEL_EXCEPTIONS
+from cancel import STOP_EXCEPTIONS
 from config import (
     AD_CATEGORIES,
     CUE_MATCH_STAGE,
@@ -20,6 +20,7 @@ from config import (
     AD_REVIEWER_PARALLEL_ADS_MIN,
     AD_REVIEWER_PARALLEL_ADS_MAX,
     resolve_env_backed_default,
+    HOLD_REASON_ESTIMATED_PATTERN,
     HOLD_REASON_REVIEWER_CONTRADICTION,
     HOLD_REASON_REVIEWER_BOUNDARY_CONFLICT,
     HOLD_REASON_REVIEWER_FAILED,
@@ -27,15 +28,19 @@ from config import (
     HOLD_REASON_REVIEWER_REJECT_CONFLICT,
     AUDIO_CUE_ROLE_NON_AD,
     AUDIO_CUE_TYPE_CONTENT_TRANSITION,
-    AUDIO_CUE_SOURCE_TEMPLATE,
     AUDIO_CUE_START_EDGE_ROLES,
     AUDIO_CUE_END_EDGE_ROLES,
+    cue_snapped_from,
+    is_pending_review,
     is_template_cue,
     measured_evidence,
+    MIN_AD_DURATION,
     MIN_AD_DURATION_FOR_REMOVAL,
     MIN_CUT_CONFIDENCE,
+    OVERRULED_TRIM_KEY,
     resolve_max_boundary_shift,
 )
+from ad_validator import ONE_EDGE_SHORT_TAIL, Decision, hold_flag
 from audio_enforcer import content_anchors
 from ad_detector.boundaries import timed_line_segments
 from ad_detector.cue_boundary_snap import (
@@ -62,11 +67,11 @@ from utils.http import redact_log_text
 from utils.llm_call import call_llm, call_llm_for_window, schema_format_for
 from utils.llm_response import extract_json_ads_array, extract_json_object
 from utils.markers import (
-    COARSE_MEMBER_STAGES, EDGE_TOLERANCE, clip_merge_spans,
+    COARSE_MEMBER_STAGES, EDGE_TOLERANCE, PATTERN_OPEN_EDGE, carve_fragment, clip_merge_spans,
     dai_core_bounds, dai_core_spans, dai_probe_spans, edge_support,
     finite_number, hard_member_spans, hard_members, invalidate_tail_provenance,
     member_spans, precise_edge, reviewer_independent_spans, set_reviewer_locks, span_bounds, spans_match,
-    silent_absorbed_spans, subtract_spans, union_cover,
+    silent_absorbed_spans, subtract_spans, timed_span, union_cover,
 )
 from utils.prompt import (
     format_sponsor_block, render_prompt, apply_override, seed_sponsors_enabled,
@@ -126,22 +131,9 @@ def _skips_reviewer(ad, db=None) -> bool:
             or _is_own_segment_match(ad, db))
 
 
-def _cue_snapped_from(ad, edge):
-    """The edge's value before a template cue snap that still holds, else None."""
-    rec = (ad.get('cue_snap') or {}).get(edge) or {}
-    value = finite_number(ad.get(edge))
-    original = finite_number(rec.get('original'))
-    shift = finite_number(rec.get('shift_seconds'))
-    if (value is None or original is None or shift is None or rec.get('template_id') is None
-            or rec.get('source') != AUDIO_CUE_SOURCE_TEMPLATE
-            or abs(value - original - shift) > EDGE_TOLERANCE):
-        return None
-    return original
-
-
 def _pre_snap_edge(ad, edge):
     """The edge where it was before a template cue snap that still holds, else where it is now."""
-    snapped_from = _cue_snapped_from(ad, edge)
+    snapped_from = cue_snapped_from(ad, edge)
     return finite_number(ad.get(edge)) if snapped_from is None else snapped_from
 
 
@@ -201,7 +193,7 @@ def inconclusive_bounds_supported(ad: dict, db) -> bool:
             and abs(end - (pair['end']['cue_start'] - 0.05)) <= EDGE_TOLERANCE):
         return True
 
-    if all(_cue_snapped_from(ad, edge) is not None for edge in ('start', 'end')):
+    if all(cue_snapped_from(ad, edge) is not None for edge in ('start', 'end')):
         return True
 
     pattern_id = ad.get('pattern_id')
@@ -451,7 +443,66 @@ def _boundary_conflict_hold(ad: dict, verdict: "ReviewVerdict") -> dict:
     held['reviewer_boundary_conflict'] = True
     held['reviewer_proposed_start'] = verdict.adjusted_start
     held['reviewer_proposed_end'] = verdict.adjusted_end
+    if verdict.overruled_trim:
+        held[OVERRULED_TRIM_KEY] = True
     return held
+
+
+# Audio the clamp rules put back past a reviewer's trim is held, not cut, above both of these.
+OVERRULED_HOLD_MIN_SECONDS = 10.0
+OVERRULED_HOLD_MIN_WORDS = 10
+
+
+def _words_in_span(segments, start: float, end: float) -> int:
+    """Transcript words in [start, end): timed words by midpoint, an untimed segment pro rata by overlap."""
+    total = 0
+    for seg in segments or []:
+        timed = [span for span in (timed_span(w) for w in seg.get('words') or []) if span]
+        if timed:
+            total += sum(1 for lo, hi in timed if start <= (lo + hi) / 2 < end)
+        else:
+            span = timed_span(seg)
+            if span and span[1] > span[0]:
+                overlap = max(0.0, min(span[1], end) - max(span[0], start))
+                total += round(len((seg.get('text') or '').split()) * overlap / (span[1] - span[0]))
+    return total
+
+
+def _overruled_spans(final: tuple, proposed: tuple, segments) -> tuple:
+    """Parts of the final span outside the reviewer's proposal, when they are big enough to hold."""
+    spans = [(a, b) for a, b in subtract_spans([final], [proposed]) if b - a > EDGE_TOLERANCE]
+    if sum(b - a for a, b in spans) <= OVERRULED_HOLD_MIN_SECONDS:
+        return ()
+    if sum(_words_in_span(segments, a, b) for a, b in spans) < OVERRULED_HOLD_MIN_WORDS:
+        return ()
+    return tuple(spans)
+
+
+def _split_overruled(proposed: tuple, final: tuple, original: tuple, segments, prefix: str):
+    """(bounds to cut, spans to hold, hold the whole span) when the clamp rules put back audio the reviewer trimmed."""
+    if not _clamp_overrode(*proposed, *original, *final):
+        return final, (), False
+    overruled = _overruled_spans(final, proposed, segments)
+    if not overruled:
+        return final, (), False
+    agreed = (max(final[0], proposed[0]), min(final[1], proposed[1]))
+    if agreed[1] - agreed[0] < MIN_AD_DURATION_FOR_REMOVAL:
+        # Nothing both sides agree on is worth cutting.
+        return final, (), True
+    logger.info(
+        f"{prefix} Reviewer adjust overruled by clamp rules: holding "
+        + ", ".join(f"{a:.1f}-{b:.1f}s ({b - a:.1f}s)" for a, b in overruled)
+        + f"; cutting the agreed {agreed[0]:.1f}-{agreed[1]:.1f}s")
+    return agreed, overruled, False
+
+
+def overruled_trim_holds(ad: dict, verdict: "ReviewVerdict") -> list[dict]:
+    """Held markers for the audio a reviewer trim excluded and the clamp rules put back."""
+    if (verdict.inconclusive_hold or verdict.boundary_conflict
+            or is_contradiction_hold(verdict.verdict, verdict.reasoning, verdict.structured_is_ad)):
+        return []
+    return [_boundary_conflict_hold(carve_fragment(ad, lo, hi), verdict)
+            for lo, hi in verdict.overruled_spans]
 
 
 def span_lacks_words(segments, start: float, end: float) -> bool:
@@ -969,6 +1020,9 @@ class ReviewVerdict:
     # Adjust edges the model gave as numbers that survived the clamp; later stages may not widen them.
     locked_edges: tuple = ()
     addressing_mode: str | None = None
+    # Audio the clamp rules put back after the reviewer trimmed it, held instead of cut; the flag covers a whole-span hold.
+    overruled_spans: tuple = ()
+    overruled_trim: bool = False
 
 
 @dataclass
@@ -980,6 +1034,8 @@ class ReviewResult:
     are ads a human must settle and are never cut.
     """
     accepted_after_review: list[dict] = field(default_factory=list)
+    # One-edge pattern matches the reviewer did not reject or hold; the caller cuts those that reached full length.
+    open_edge_reviewed: list[dict] = field(default_factory=list)
     rejected_by_reviewer: list[dict] = field(default_factory=list)
     resurrected: list[dict] = field(default_factory=list)
     verdicts: list[ReviewVerdict] = field(default_factory=list)
@@ -1314,6 +1370,57 @@ def _edge_item(ad: dict, edge: str, min_conf: float, hard: list[dict]) -> str:
     precise = ', precise' if support['precise'] else ''
     return f"{edge} {support['measured']:.1f}s ({support['source']}{precise})"
 
+OPEN_EDGE_RELEASED_FLAG = 'INFO: Reviewer placed the open edge'
+# Open edge -> (matched line, verb for finding the ad's real edge).
+_OPEN_EDGE_LINES = {'start': ('closing', 'begins'), 'end': ('opening', 'finishes')}
+
+
+def _open_edge_framing(ad: dict, episode_meta: dict) -> str:
+    """Prompt text for a one-edge pattern match: the matched line is known, the other edge is not."""
+    edge = ad.get(PATTERN_OPEN_EDGE)
+    if edge not in _OPEN_EDGE_LINES:
+        return ''
+    line, verb = _OPEN_EDGE_LINES[edge]
+    text = (
+        f"Only the {line} line of a known sponsor ad was matched here, so the ad's {edge} is unknown "
+        f"and the span above is just that line. Find where the ad really {verb} in the transcript "
+        f"and return it as {edge}; keep the other edge unless the line runs on.\n")
+    barriers = episode_meta.get('hard_barriers') or []
+    if edge == 'start':
+        limits = [b['end'] for b in barriers if b['end'] <= ad['start'] + EDGE_TOLERANCE]
+        limit, side = max(limits, default=None), 'before'
+    else:
+        limits = [b['start'] for b in barriers if b['start'] >= ad['end'] - EDGE_TOLERANCE]
+        limit, side = min(limits, default=None), 'past'
+    if limit is not None:
+        text += f"Cut or protected audio ends the search at {limit:.1f}s; the {edge} cannot go {side} it.\n"
+    return text
+
+
+def clear_open_edge_hold(ad: dict) -> None:
+    """Drop a one-edge match's validator hold, with the flag that announced it."""
+    ad.pop(PATTERN_OPEN_EDGE, None)
+    ad.pop('hold_reason', None)
+    ad['held_for_review'] = False
+    flags = (ad.get('validation') or {}).get('flags')
+    if flags:
+        flags[:] = [f for f in flags if f != hold_flag(HOLD_REASON_ESTIMATED_PATTERN)]
+
+
+def settle_open_edge(ad: dict) -> bool:
+    """Release a reviewed one-edge match whose span reached the minimum ad length; False leaves it held."""
+    if float(ad['end']) - float(ad['start']) < floor_for(ad, MIN_AD_DURATION):
+        return False
+    clear_open_edge_hold(ad)
+    ad['was_cut'] = True
+    validation = ad.setdefault('validation', {})
+    validation['decision'] = Decision.ACCEPT.value
+    flags = validation.setdefault('flags', [])
+    flags[:] = [f for f in flags if not f.endswith(ONE_EDGE_SHORT_TAIL)]
+    if OPEN_EDGE_RELEASED_FLAG not in flags:
+        flags.append(OPEN_EDGE_RELEASED_FLAG)
+    return True
+
 
 def _format_policy_section(ad: dict, episode_meta: dict, max_shift: float) -> str:
     """Effective category actions, nearby hard protection and member provenance for one ad."""
@@ -1385,6 +1492,7 @@ class AdReviewer:
         pass_num: int,
         pass_model: str,
         pass_provider: str | None = None,
+        open_edge_ads: list[dict] | None = None,
     ) -> ReviewResult:
         """Run reviewer over both pools; returns ReviewResult (post-reviewer accepted list plus audit trail).
 
@@ -1393,13 +1501,14 @@ class AdReviewer:
         coordinate space. pass_model / pass_provider apply when review_model / review_provider is ``same_as_pass``
         (omitted callers use the global effective provider). On catastrophic failure each accepted ad gets a
         synthetic failure verdict and the per-ad failure rule.
+        open_edge_ads are held one-edge pattern matches, reviewed like accepted ads but never cut here.
         """
         try:
             return self._review_inner(
                 accepted_ads, resurrection_eligible, segments,
-                episode_meta, pass_num, pass_model, pass_provider,
+                episode_meta, pass_num, pass_model, pass_provider, open_edge_ads,
             )
-        except (ProviderRateLimitedError, *CANCEL_EXCEPTIONS):
+        except (ProviderRateLimitedError, *STOP_EXCEPTIONS):
             raise
         except Exception as e:
             logger.error(
@@ -1438,12 +1547,12 @@ class AdReviewer:
         return result
 
     def _settle_abstained(self, result, verdict, ad, episode_meta,
-                          check_support=True) -> bool:
+                          check_support=True, kept=None) -> bool:
         """Hold a failed review on unsupported bounds; True when settled here."""
         if verdict.verdict != "failure":
             return False
         if check_support and inconclusive_bounds_supported(ad, self.db):
-            result.accepted_after_review.append(ad)
+            (result.accepted_after_review if kept is None else kept).append(ad)
             return True
         logger.info(
             f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
@@ -1465,8 +1574,10 @@ class AdReviewer:
         pass_num: int,
         pass_model: str,
         pass_provider: str | None = None,
+        open_edge_ads: list[dict] | None = None,
     ) -> ReviewResult:
-        if not accepted_ads and not resurrection_eligible:
+        open_edge_ads = open_edge_ads or []
+        if not accepted_ads and not resurrection_eligible and not open_edge_ads:
             return ReviewResult()
 
         max_shift = resolve_max_boundary_shift(self.db)
@@ -1482,11 +1593,11 @@ class AdReviewer:
         result = ReviewResult(verdicts=[])
 
         parallel_ads = _resolve_reviewer_parallel_ads()
-        if parallel_ads > 1 and (len(accepted_ads) + len(resurrection_eligible)) > 1:
+        if parallel_ads > 1 and (len(accepted_ads) + len(open_edge_ads) + len(resurrection_eligible)) > 1:
             logger.info(
                 f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
                 f"Reviewer pass {pass_num} running "
-                f"{len(accepted_ads)}+{len(resurrection_eligible)} ads with "
+                f"{len(accepted_ads)}+{len(open_edge_ads)}+{len(resurrection_eligible)} ads with "
                 f"concurrency={parallel_ads}"
             )
 
@@ -1507,62 +1618,120 @@ class AdReviewer:
             max_shift=max_shift,
             max_workers=parallel_ads,
         )
-        for verdict, updated_ad in accepted_results:
-            # Skipped ads (see _skips_reviewer) keep their bounds and cut decision; no ReviewVerdict is made
-            # because ad_reviewer_log and totalReviews count LLM calls. validation.user_confirmed is the audit record.
-            if verdict is None:
-                result.accepted_after_review.append(updated_ad)
-                continue
-            result.verdicts.append(verdict)
-            log_contradiction_event(
-                verdict, model=verdict.model_used,
-                slug=episode_meta.get('slug'),
-                episode_id=episode_meta.get('episode_id'))
-            if self._settle_abstained(result, verdict, updated_ad, episode_meta):
-                continue
-            if verdict.verdict == "reject":
-                evidence = reject_hold_evidence(updated_ad)
-                if evidence:
-                    # Measured evidence outranks one model's opinion, so a
-                    # human rules on it. The apply path stamps the hold.
-                    verdict.reject_hold_reason = (
-                        HOLD_REASON_REVIEWER_REJECT_CONFLICT)
-                    verdict.reject_saw_no_text = span_lacks_words(
-                        segments, updated_ad['start'], updated_ad['end'])
+        def pools():
+            yield accepted_results, result.accepted_after_review, episode_meta.get('hard_barriers') or []
+            # An open edge stops at cuts already accepted, before and after their review, as at kept audio.
+            open_meta = {**episode_meta, 'hard_barriers': [
+                *(episode_meta.get('hard_barriers') or []),
+                *({'start': ad['start'], 'end': ad['end']}
+                  for ad in (*accepted_ads, *result.accepted_after_review))]}
+            yield self._run_review_batch(
+                open_edge_ads,
+                pool="accepted",
+                pass_num=pass_num,
+                segments=segments,
+                transcript_units=transcript_units,
+                episode_meta=open_meta,
+                system_prompt=review_prompt,
+                model=model,
+                max_shift=max_shift,
+                max_workers=parallel_ads,
+            ), result.open_edge_reviewed, open_meta['hard_barriers']
+
+        for results, kept, barriers in pools():
+            for verdict, updated_ad in results:
+                # Skipped ads (see _skips_reviewer) keep their bounds and cut decision; no ReviewVerdict is made
+                # because ad_reviewer_log and totalReviews count LLM calls. validation.user_confirmed is the audit record.
+                if verdict is None:
+                    kept.append(updated_ad)
+                    continue
+                result.verdicts.append(verdict)
+                log_contradiction_event(
+                    verdict, model=verdict.model_used,
+                    slug=episode_meta.get('slug'),
+                    episode_id=episode_meta.get('episode_id'))
+                if self._settle_abstained(result, verdict, updated_ad, episode_meta, kept=kept):
+                    continue
+                if verdict.verdict == "reject":
+                    evidence = reject_hold_evidence(updated_ad)
+                    if evidence:
+                        # Measured evidence outranks one model's opinion, so a
+                        # human rules on it. The apply path stamps the hold.
+                        verdict.reject_hold_reason = (
+                            HOLD_REASON_REVIEWER_REJECT_CONFLICT)
+                        verdict.reject_saw_no_text = span_lacks_words(
+                            segments, updated_ad['start'], updated_ad['end'])
+                        logger.warning(
+                            f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
+                            f"Reviewer reject held @ "
+                            f"{verdict.original_start:.1f}-{verdict.original_end:.1f}s: "
+                            f"span carries {evidence}"
+                        )
+                        held = dict(updated_ad)
+                        mark_reviewer_hold(held, verdict, HOLD_REASON_REVIEWER_REJECT_CONFLICT,
+                                           replace=True)
+                        if verdict.reject_saw_no_text:
+                            held['reviewer_saw_no_text'] = True
+                        result.held_by_reject_evidence.append(held)
+                        continue
+                    marked = dict(updated_ad)
+                    stamp_reviewer_fields(marked, verdict, replace=True)
+                    marked["was_cut"] = False
+                    marked["source"] = "reviewer"
+                    result.rejected_by_reviewer.append(marked)
+                elif verdict.boundary_conflict:
+                    result.held_by_boundary_conflict.append(
+                        _boundary_conflict_hold(updated_ad, verdict))
+                elif is_contradiction_hold(
+                        verdict.verdict, verdict.reasoning,
+                        verdict.structured_is_ad):
+                    held = dict(updated_ad)
+                    mark_reviewer_hold(held, verdict, HOLD_REASON_REVIEWER_CONTRADICTION,
+                                       replace=True)
+                    held["reviewer_contradiction"] = True
+                    # Preserve the reviewer's proposed trim so the review UI can offer approving the trimmed span. An
+                    # adjust verdict already carries adjusted_*; a confirmed one came back unchanged, so recover bounds from
+                    # the reasoning prose with one follow-up call (on failure the hold ships without bounds). The persisted
+                    # marker (via _apply_reviewer_verdict_to_ad in processing.py) keeps pass-1 boundaries; mirrored here so
+                    # both hold sites share one shape.
+                    if verdict.verdict == "confirmed":
+                        recovered = self._recover_contradiction_trim(
+                            verdict,
+                            ad=updated_ad,
+                            segments=segments,
+                            model=model,
+                            pass_num=pass_num,
+                            slug=episode_meta.get('slug'),
+                            episode_id=episode_meta.get('episode_id'),
+                            min_conf=min_conf,
+                        )
+                        if recovered is not None:
+                            # Recovery applies the member floor; a one-tap approve must not cross untranscribed audio.
+                            verdict.adjusted_start, verdict.adjusted_end = _hold_inward_limits(
+                                updated_ad, *recovered, verdict.original_start,
+                                verdict.original_end, transcript_units,
+                                barriers,
+                                episode_meta.get('audio_analysis'))
+                    if (verdict.adjusted_start is not None
+                            and verdict.adjusted_end is not None):
+                        held["reviewer_proposed_start"] = verdict.adjusted_start
+                        held["reviewer_proposed_end"] = verdict.adjusted_end
                     logger.warning(
                         f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
-                        f"Reviewer reject held @ "
+                        f"Reviewer contradiction hold @ "
                         f"{verdict.original_start:.1f}-{verdict.original_end:.1f}s: "
-                        f"span carries {evidence}"
+                        f"verdict={verdict.verdict} but reasoning says not an ad: "
+                        f"reasoning={verdict.reasoning[:80]!r}"
                     )
-                    held = dict(updated_ad)
-                    mark_reviewer_hold(held, verdict, HOLD_REASON_REVIEWER_REJECT_CONFLICT,
-                                       replace=True)
-                    if verdict.reject_saw_no_text:
-                        held['reviewer_saw_no_text'] = True
-                    result.held_by_reject_evidence.append(held)
-                    continue
-                marked = dict(updated_ad)
-                stamp_reviewer_fields(marked, verdict, replace=True)
-                marked["was_cut"] = False
-                marked["source"] = "reviewer"
-                result.rejected_by_reviewer.append(marked)
-            elif verdict.boundary_conflict:
-                result.held_by_boundary_conflict.append(
-                    _boundary_conflict_hold(updated_ad, verdict))
-            elif is_contradiction_hold(
-                    verdict.verdict, verdict.reasoning,
-                    verdict.structured_is_ad):
-                held = dict(updated_ad)
-                mark_reviewer_hold(held, verdict, HOLD_REASON_REVIEWER_CONTRADICTION,
-                                   replace=True)
-                held["reviewer_contradiction"] = True
-                # Preserve the reviewer's proposed trim so the review UI can offer approving the trimmed span. An
-                # adjust verdict already carries adjusted_*; a confirmed one came back unchanged, so recover bounds from
-                # the reasoning prose with one follow-up call (on failure the hold ships without bounds). The persisted
-                # marker (via _apply_reviewer_verdict_to_ad in processing.py) keeps pass-1 boundaries; mirrored here so
-                # both hold sites share one shape.
-                if verdict.verdict == "confirmed":
+                    result.held_by_contradiction.append(held)
+                elif (verdict.verdict == "confirmed"
+                      and pass_num == 1
+                      and not verdict.proposal_clamped
+                      and reasoning_affirms_ad(verdict.reasoning)
+                      and _TRIM_LANGUAGE_RE.search(verdict.reasoning or "")):
+                    # Affirmed ad whose prose describes a trim the boundary arithmetic missed: recover the trim and apply it
+                    # as an adjust, or accept unchanged on failure. Never a hold (the reviewer says this IS an ad). Pass 1
+                    # only: the pass-2 apply path coerces every adjust back to confirmed, so recovery would buy nothing.
                     recovered = self._recover_contradiction_trim(
                         verdict,
                         ad=updated_ad,
@@ -1573,98 +1742,74 @@ class AdReviewer:
                         episode_id=episode_meta.get('episode_id'),
                         min_conf=min_conf,
                     )
-                    if recovered is not None:
-                        # Recovery applies the member floor; a one-tap approve must not cross untranscribed audio.
-                        verdict.adjusted_start, verdict.adjusted_end = _hold_inward_limits(
-                            updated_ad, *recovered, verdict.original_start,
-                            verdict.original_end, transcript_units,
-                            episode_meta.get('hard_barriers') or [],
-                            episode_meta.get('audio_analysis'))
-                if (verdict.adjusted_start is not None
-                        and verdict.adjusted_end is not None):
-                    held["reviewer_proposed_start"] = verdict.adjusted_start
-                    held["reviewer_proposed_end"] = verdict.adjusted_end
-                logger.warning(
-                    f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
-                    f"Reviewer contradiction hold @ "
-                    f"{verdict.original_start:.1f}-{verdict.original_end:.1f}s: "
-                    f"verdict={verdict.verdict} but reasoning says not an ad: "
-                    f"reasoning={verdict.reasoning[:80]!r}"
-                )
-                result.held_by_contradiction.append(held)
-            elif (verdict.verdict == "confirmed"
-                  and pass_num == 1
-                  and not verdict.proposal_clamped
-                  and reasoning_affirms_ad(verdict.reasoning)
-                  and _TRIM_LANGUAGE_RE.search(verdict.reasoning or "")):
-                # Affirmed ad whose prose describes a trim the boundary arithmetic missed: recover the trim and apply it
-                # as an adjust, or accept unchanged on failure. Never a hold (the reviewer says this IS an ad). Pass 1
-                # only: the pass-2 apply path coerces every adjust back to confirmed, so recovery would buy nothing.
-                recovered = self._recover_contradiction_trim(
-                    verdict,
-                    ad=updated_ad,
-                    segments=segments,
-                    model=model,
-                    pass_num=pass_num,
-                    slug=episode_meta.get('slug'),
-                    episode_id=episode_meta.get('episode_id'),
-                    min_conf=min_conf,
-                )
-                if recovered is None:
-                    result.accepted_after_review.append(updated_ad)
-                elif self._proposal_conflicts_with_protection(
-                        updated_ad, recovered[0], recovered[1],
-                        verdict.original_start, verdict.original_end,
-                        min_conf):
-                    verdict.verdict = "adjust"
-                    verdict.adjusted_start, verdict.adjusted_end = recovered
-                    verdict.boundary_conflict = True
-                    logger.warning(
-                        f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
-                        f"Reviewer boundary conflict @ "
-                        f"{verdict.original_start:.1f}-{verdict.original_end:.1f}s: "
-                        f"recovered {recovered[0]:.1f}-{recovered[1]:.1f}s retained for review"
-                    )
-                    result.held_by_boundary_conflict.append(
-                        _boundary_conflict_hold(updated_ad, verdict))
+                    if recovered is None:
+                        kept.append(updated_ad)
+                    elif self._proposal_conflicts_with_protection(
+                            updated_ad, recovered[0], recovered[1],
+                            verdict.original_start, verdict.original_end,
+                            min_conf):
+                        verdict.verdict = "adjust"
+                        verdict.adjusted_start, verdict.adjusted_end = recovered
+                        verdict.boundary_conflict = True
+                        logger.warning(
+                            f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
+                            f"Reviewer boundary conflict @ "
+                            f"{verdict.original_start:.1f}-{verdict.original_end:.1f}s: "
+                            f"recovered {recovered[0]:.1f}-{recovered[1]:.1f}s retained for review"
+                        )
+                        result.held_by_boundary_conflict.append(
+                            _boundary_conflict_hold(updated_ad, verdict))
+                    else:
+                        new_start, new_end = self._clamp_proposed_bounds(
+                            updated_ad, recovered[0], recovered[1],
+                            verdict.original_start, verdict.original_end,
+                            max_shift,
+                            episode_meta.get('slug'),
+                            episode_meta.get('episode_id'),
+                            segments=segments, transcript_units=transcript_units,
+                            hard_barriers=barriers,
+                            min_conf=min_conf,
+                            audio_analysis=episode_meta.get('audio_analysis'))
+                        (new_start, new_end), overruled, whole_hold = _split_overruled(
+                            recovered, (new_start, new_end),
+                            (verdict.original_start, verdict.original_end), segments,
+                            f"[{episode_meta.get('slug')}:{episode_meta.get('episode_id')}] "
+                            f"@ {verdict.original_start:.1f}-{verdict.original_end:.1f}s")
+                        if whole_hold:
+                            verdict.verdict = "adjust"
+                            verdict.adjusted_start, verdict.adjusted_end = recovered
+                            verdict.boundary_conflict = verdict.overruled_trim = True
+                            result.held_by_boundary_conflict.append(
+                                _boundary_conflict_hold(updated_ad, verdict))
+                            continue
+                        verdict.overruled_spans, verdict.overruled_trim = overruled, bool(overruled)
+                        if _bounds_unchanged(new_start, new_end,
+                                             verdict.original_start,
+                                             verdict.original_end):
+                            # Clamped back to the original: an adjust stamp
+                            # would misreport it as moved.
+                            kept.append(updated_ad)
+                            continue
+                        verdict.verdict = "adjust"
+                        verdict.adjusted_start = new_start
+                        verdict.adjusted_end = new_end
+                        # Prose-recovered bounds are never locked and skip the transcript clamp.
+                        trimmed = _adjusted_ad_copy(
+                            updated_ad, new_start, new_end,
+                            verdict.original_start, verdict.original_end,
+                            verdict.reasoning, verdict.confidence,
+                            verdict.model_used)
+                        kept.append(trimmed)
+                        logger.info(
+                            f"[{episode_meta.get('slug')}:"
+                            f"{episode_meta.get('episode_id')}] Affirmed "
+                            f"confirm routed to trim recovery @ "
+                            f"{verdict.original_start:.1f}-"
+                            f"{verdict.original_end:.1f}s -> "
+                            f"{new_start:.1f}-{new_end:.1f}s (applied as adjust)"
+                        )
                 else:
-                    new_start, new_end = self._clamp_proposed_bounds(
-                        updated_ad, recovered[0], recovered[1],
-                        verdict.original_start, verdict.original_end,
-                        max_shift,
-                        episode_meta.get('slug'),
-                        episode_meta.get('episode_id'),
-                        segments=segments, transcript_units=transcript_units,
-                        hard_barriers=episode_meta.get('hard_barriers'),
-                        min_conf=min_conf,
-                        audio_analysis=episode_meta.get('audio_analysis'))
-                    if _bounds_unchanged(new_start, new_end,
-                                         verdict.original_start,
-                                         verdict.original_end):
-                        # Clamped back to the original: an adjust stamp
-                        # would misreport it as moved.
-                        result.accepted_after_review.append(updated_ad)
-                        continue
-                    verdict.verdict = "adjust"
-                    verdict.adjusted_start = new_start
-                    verdict.adjusted_end = new_end
-                    # Prose-recovered bounds are never locked and skip the transcript clamp.
-                    trimmed = _adjusted_ad_copy(
-                        updated_ad, new_start, new_end,
-                        verdict.original_start, verdict.original_end,
-                        verdict.reasoning, verdict.confidence,
-                        verdict.model_used)
-                    result.accepted_after_review.append(trimmed)
-                    logger.info(
-                        f"[{episode_meta.get('slug')}:"
-                        f"{episode_meta.get('episode_id')}] Affirmed "
-                        f"confirm routed to trim recovery @ "
-                        f"{verdict.original_start:.1f}-"
-                        f"{verdict.original_end:.1f}s -> "
-                        f"{new_start:.1f}-{new_end:.1f}s (applied as adjust)"
-                    )
-            else:
-                result.accepted_after_review.append(updated_ad)
+                    kept.append(updated_ad)
 
         resurrection_results = self._run_review_batch(
             resurrection_eligible,
@@ -1735,7 +1880,7 @@ class AdReviewer:
                 idx = futures[fut]
                 try:
                     ordered[idx] = fut.result()
-                except CANCEL_EXCEPTIONS:
+                except STOP_EXCEPTIONS:
                     for pending in futures:
                         pending.cancel()
                     raise
@@ -1920,6 +2065,13 @@ class AdReviewer:
             new_start, new_end, original_start, original_end,
             clamped_start, clamped_end)
 
+        overruled, whole_hold = (), False
+        if pool == "accepted" and not boundary_conflict:
+            (clamped_start, clamped_end), overruled, whole_hold = _split_overruled(
+                (new_start, new_end), (clamped_start, clamped_end), (original_start, original_end),
+                segments, f"[{slug}:{episode_id}] @ {original_start:.1f}-{original_end:.1f}s")
+            boundary_conflict = whole_hold
+
         # Verdict is derived from the boundary delta, not from the LLM.
         delta_start = clamped_start - original_start
         delta_end = clamped_end - original_end
@@ -1957,6 +2109,7 @@ class AdReviewer:
                     model_used=model, latency_ms=latency_ms, success=True,
                     structured_is_ad=structured_is_ad,
                     boundary_conflict=True,
+                    overruled_trim=whole_hold,
                 ),
                 ad,
             )
@@ -1985,6 +2138,8 @@ class AdReviewer:
                     model_used=model, latency_ms=latency_ms, success=True,
                     structured_is_ad=structured_is_ad,
                     locked_edges=locked_edges,
+                    overruled_spans=overruled,
+                    overruled_trim=bool(overruled),
                 ),
                 updated,
             )
@@ -2228,7 +2383,7 @@ class AdReviewer:
                     model, 'trim_recovery', TRIM_RECOVERY_JSON_SCHEMA,
                     'Ad sub-span inside the original candidate.', provider=provider),
             )
-        except CANCEL_EXCEPTIONS:
+        except STOP_EXCEPTIONS:
             raise
         except Exception as e:
             # call_llm never raises by contract; belt-and-braces so a bug
@@ -2385,6 +2540,7 @@ class AdReviewer:
                 f"This is the candidate ad to review.\n"
                 f"Original boundaries: {start:.2f}s - {end:.2f}s.\n"
             )
+        framing += _open_edge_framing(ad, episode_meta)
 
         cue_section = _format_cue_section(
             audio_analysis=episode_meta.get('audio_analysis'),
@@ -2605,6 +2761,16 @@ def split_resurrection_pool(
             continue
         eligible.append(ad)
     return eligible
+
+
+def split_open_edge_pool(all_ads_with_validation: list[dict]) -> list[dict]:
+    """One-edge pattern matches the validator held for being too short; the reviewer looks for the open edge."""
+    return [ad for ad in all_ads_with_validation
+            if ad.get(PATTERN_OPEN_EDGE)
+            and ad.get("detection_stage") == "text_pattern"
+            and is_pending_review(ad)
+            and ad.get("hold_reason") == HOLD_REASON_ESTIMATED_PATTERN
+            and not ad.get("_user_kept_by_trim")]
 
 
 def _has_disqualifying_reasons(validation: dict) -> bool:

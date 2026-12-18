@@ -8,12 +8,16 @@ import math
 import os
 import re
 from datetime import datetime, timezone
+from collections.abc import Callable
 from email.utils import parseaddr
 from functools import partial
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import community_consent
 import email_service
+import audiobookshelf_sync
+import gpodder_sync
 import webhook_service
 from config import (
     FETCHED_RETENTION_GRACE_DAYS_MAX, FETCHED_RETENTION_GRACE_DAYS_MIN,
@@ -36,6 +40,7 @@ from db_backup_service import (
 from database.ad_scope import UnknownPlatform, validate_platform_override
 from database.podcasts import FEED_TYPES, MAX_NETWORK_ID_CHARS, normalize_network_id
 from database.settings import SETTINGS_REGISTRY, registry_default
+from sync_common import field_error
 from systemone.tuning import (
     LEGACY_REVIEW_FIELDS, SystemOneSettingsError, drop_legacy_review_fields, merge_profile,
     profile_from_snapshot,
@@ -56,19 +61,24 @@ from utils.time import utc_now_iso
 from utils.validation import is_dangerous_slug, is_valid_slug
 from utils.feed_guid import compute_feed_guid
 
+GPODDER_PASSWORD_REMOVED = (
+    'The gPodder server or username changed without a password, so the saved password was removed. '
+    'Enter it again in Settings.')
+ABS_KEY_REMOVED = (
+    'The Audiobookshelf server changed without an API key, so the saved key was removed. '
+    'Enter it again in Settings.')
 FORMAT = 'minuspod-runtime-config'
 FORMAT_VERSION = 1
 MAX_CONFIG_REQUEST_BYTES = 10 * 1024 * 1024
-EXCLUDED_SETTINGS = frozenset({
+RUN_STATE_SETTINGS = frozenset(key for key, spec in SETTINGS_REGISTRY.items() if spec.run_state)
+EXCLUDED_SETTINGS = RUN_STATE_SETTINGS | frozenset({
     'pattern_cleanup_schedule_anchor', 'provider_budget_fx_fetched_at',
     'provider_budget_fx_source_date', 'provider_budget_fx_rate',
     'provider_crypto_salt', 'provider_config_revision', 'config_transfer_revision',
-    # pattern server consent, identity and sync state belong to this instance
-    'community_consent', 'community_instance_id', 'community_sync_cursor', 'community_sync_slot',
-    'community_sync_full_pending', 'community_sync_last_success_at', 'community_sync_last_changed',
-    'community_sync_retry_at', 'community_ad_scopes_version', 'community_sync_languages',
-    'community_server_reachable', 'community_server_checked_at', 'community_server_contract', 'community_server_contract_checked_at',
-    'community_server_hold_until', 'community_server_hold_since', 'community_server_changed',
+    # instance-local setup state: saved address, generated token, key acknowledgement
+    'base_url', 'setup_completed', 'generated_setup_token', 'encryption_key_backup_acknowledged',
+    # pattern server consent and identity belong to this instance; its sync run state is flagged in the registry
+    'community_consent', 'community_instance_id', 'community_sync_slot',
     # model fields to restore after none are tied to this instance's accounts
     'llm_pre_none_identity',
     # yt-dlp runtime status is instance state, not configuration
@@ -157,17 +167,19 @@ _YOUTUBE_COLUMN_ORDER = ('youtube_source_kind', 'youtube_source_id', *YOUTUBE_BO
 YOUTUBE_COLUMNS = frozenset(_YOUTUBE_COLUMN_ORDER)
 FEED_COLUMNS = (
     'title', 'description', 'source_url', 'network_id', 'dai_platform', 'dai_platform_override',
-    'network_id_override', 'audio_analysis_override', 'auto_process_override',
+    'network_id_override', 'audio_analysis_override', 'auto_process_override', 'abs_sync_excluded',
     'auto_process_max_age_hours_override',
     'language_override', 'download_user_agent_override', 'feed_user_agent_override',
     'title_override', 'description_override', 'detection_notes', 'detection_mode', 'chapter_notes',
     'chapters_mode', 'chapters_in_notes', 'review_links_in_notes',
+    'processing_summary_in_notes', 'use_publisher_assets',
     'show_notes_chapters', 'own_episode_guids',
     'cue_template_score_override', 'cue_create_from_pairs_override',
     'cue_cut_matches_override',
     'cue_pair_min_break_override', 'cue_pair_max_break_override',
     'cue_pair_max_break_fraction_override', 'cue_snap_confidence_override',
-    'cue_snap_lead_override', 'cue_snap_lag_override', 'silence_snap_enabled',
+    'cue_snap_lead_override', 'cue_snap_lag_override', 'cue_block_reach_override',
+    'silence_snap_enabled',
     'transition_snap_enabled', 'max_ad_duration_override',
     'max_ad_duration_reject_override', 'ad_detection_exclude_start_override',
     'splice_veto_enabled', 'cue_gated_approval', 'differential_fetch_enabled',
@@ -184,6 +196,7 @@ FEED_COLUMNS = (
     'low_ad_yield_action', 'episode_logs', 'retention_days_override',
     'keep_original_audio_override', 'author', 'explicit',
     'audio_replacement_sound_override', 'audio_mp3_stream_copy_override',
+    'audio_normalize_override', 'vad_gap_cut_speechless_override',
     'categories', 'p20_channel_json',
     *_YOUTUBE_COLUMN_ORDER,
 )
@@ -196,7 +209,7 @@ FEED_JSON_COLUMNS = frozenset({
     'description_skip_patterns', 'categories', 'p20_channel_json',
 })
 FEED_BOOL_COLUMNS = frozenset({
-    'own_episode_guids', 'silence_snap_enabled', 'transition_snap_enabled',
+    'abs_sync_excluded', 'own_episode_guids', 'silence_snap_enabled', 'transition_snap_enabled',
     'splice_veto_enabled', 'cue_gated_approval', 'only_expose_processed_episodes',
     'show_notes_chapters',
     'require_manual_approval',
@@ -207,6 +220,7 @@ FEED_BOOL_COLUMNS = frozenset({
     'differential_fetch_enabled',
     'keep_original_audio_override',
     'audio_replacement_sound_override', 'audio_mp3_stream_copy_override',
+    'audio_normalize_override', 'vad_gap_cut_speechless_override',
     *YOUTUBE_BOOL_COLUMNS,
 })
 
@@ -837,8 +851,8 @@ def _validate_feed_value(slug, key, value):
 
 
 def _setting_for_key(key, value):
-    # Sync is retired: an imported true must not switch a future client on.
-    return 'false' if key == 'community_sync_enabled' else _setting_to_storage(value)
+    # An imported true must not switch a client on: community sync is retired, a sync integration pushes only when enabled here.
+    return 'false' if key in NEVER_IMPORTED_ENABLED else _setting_to_storage(value)
 
 
 def _setting_to_storage(value):
@@ -925,12 +939,92 @@ def _normalize_import_settings(settings, db=None):
     if 'provider_budget_display_currency' in normalized:
         normalized['provider_budget_display_currency'] = normalized[
             'provider_budget_display_currency'].upper()
+    _normalize_gpodder_settings(normalized, db)
+    _normalize_audiobookshelf_settings(normalized)
     if 'podping_nodes' in normalized:
         try:
             normalized['podping_nodes'] = normalize_podping_nodes(normalized['podping_nodes'], check_hosts=True)
         except ValueError as exc:
             raise ConfigTransferError(f'podping_nodes is invalid: {exc}') from None
     return normalized
+
+
+def _decode_json_list(value):
+    """A stored JSON-string list as a list; anything else unchanged."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _normalize_gpodder_settings(settings, db):
+    """Apply the gPodder settings route's rules to imported values; invalid ones reject the file."""
+    checks = (('gpodder_server_url', gpodder_sync.server_url_text),
+              ('gpodder_username', gpodder_sync.username_text),
+              ('gpodder_device_id', gpodder_sync.device_id_text),
+              ('gpodder_target_devices', lambda value: gpodder_sync.target_devices_text(
+                  _decode_json_list(value), gpodder_sync.own_device(db, settings.get('gpodder_device_id')))))
+    for key, check in checks:
+        if key in settings:
+            try:
+                settings[key] = check(settings[key])
+            except ValueError as exc:
+                raise ConfigTransferError(field_error(key, exc)) from None
+
+
+def _normalize_audiobookshelf_settings(settings):
+    """Apply the Audiobookshelf settings route's URL rule to an imported server; no DNS lookup, since sync stays off."""
+    if 'abs_server_url' in settings:
+        try:
+            settings['abs_server_url'] = audiobookshelf_sync.server_url_text(settings['abs_server_url'], resolve=False)
+        except ValueError as exc:
+            raise ConfigTransferError(field_error('abs_server_url', exc)) from None
+
+
+def _wake_gpodder(db, conn):
+    db.clear_setting('gpodder_next_attempt_at')
+    db.bump_gpodder_change(conn)
+
+
+def _wake_audiobookshelf(db, conn):
+    for key in ('abs_next_attempt_at', 'abs_last_error', 'abs_attempts'):
+        db.clear_setting(key)
+
+
+class SyncIntegration(NamedTuple):
+    """One sync integration as the import sees it."""
+    prefix: str
+    enabled_key: str
+    secret_key: str
+    identity: Callable
+    secret_removed_warning: str
+    imported_off_warning: str
+    wake: Callable
+
+
+SYNC_INTEGRATIONS = (
+    SyncIntegration(
+        'gpodder_', 'gpodder_enabled', 'gpodder_password', gpodder_sync.saved_account, GPODDER_PASSWORD_REMOVED,
+        'gPodder sync was imported turned off. Turn it on in Settings when this instance should push its feeds.',
+        _wake_gpodder),
+    SyncIntegration(
+        'abs_', 'abs_enabled', 'abs_api_key', audiobookshelf_sync.saved_server, ABS_KEY_REMOVED,
+        'Audiobookshelf sync was imported turned off. Turn it on in Settings when this instance should push its episodes.',
+        _wake_audiobookshelf),
+)
+NEVER_IMPORTED_ENABLED = frozenset({'community_sync_enabled', *(i.enabled_key for i in SYNC_INTEGRATIONS)})
+
+
+def _apply_sync_side_effects(integration, db, conn, settings, before, warnings):
+    """After a sync import: drop a secret that no longer matches the account or server, then wake the sync."""
+    if integration.identity(db) != before and not (settings.get(integration.secret_key) or '').strip():
+        if db.get_setting(integration.secret_key):
+            warnings.append(integration.secret_removed_warning)
+        db.clear_secret(integration.secret_key)
+        db.set_setting(integration.enabled_key, 'false', is_default=False)
+    integration.wake(db, conn)
 
 
 def _stored_source(row):
@@ -1116,7 +1210,8 @@ def _validated_feed_updates(db, podcast, payload, feed_type, *, confirmed_ceilin
         elif key in ('cue_create_from_pairs_override', 'cue_cut_matches_override',
                      'differential_fetch_enabled',
                      'keep_original_audio_override', 'audio_replacement_sound_override',
-                     'audio_mp3_stream_copy_override'):
+                     'audio_mp3_stream_copy_override', 'audio_normalize_override',
+                     'vad_gap_cut_speechless_override'):
             value, error = feed_api._normalize_cue_bool_override(value, key)
             if error:
                 raise ConfigTransferError(error)
@@ -1124,6 +1219,8 @@ def _validated_feed_updates(db, podcast, payload, feed_type, *, confirmed_ceilin
                 'title_skip_patterns', 'title_include_patterns', 'description_skip_patterns',
                 'segment_category_actions') and value is not None:
             value = _canonical_json(value) if not isinstance(value, str) else value
+        elif key == 'abs_sync_excluded':
+            value = int(bool(value))  # the column is NOT NULL
         elif key in FEED_BOOL_COLUMNS and value is not None:
             value = int(value)
         if key == 'max_episodes':
@@ -1164,11 +1261,14 @@ def _validated_feed_updates(db, podcast, payload, feed_type, *, confirmed_ceilin
             value, error = feed_api._normalize_chapters_mode(value)
             if error:
                 raise ConfigTransferError(error)
-        elif key in ('chapters_in_notes', 'review_links_in_notes'):
+        elif key in ('chapters_in_notes', 'review_links_in_notes', 'processing_summary_in_notes',
+                     'use_publisher_assets'):
             value, error = feed_api._normalize_override(
                 value, feed_api.CHAPTERS_IN_NOTES_VALUES,
                 {'chapters_in_notes': 'chaptersInNotes',
-                 'review_links_in_notes': 'reviewLinksInNotes'}[key])
+                 'review_links_in_notes': 'reviewLinksInNotes',
+                 'processing_summary_in_notes': 'processingSummaryInNotes',
+                 'use_publisher_assets': 'usePublisherAssets'}[key])
             if error:
                 raise ConfigTransferError(error)
         elif key == 'title_skip_patterns':
@@ -1404,6 +1504,8 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
     added_feeds = []
     priority_changes = []
     refresh_slugs = set()
+    mode_before = {}
+    sync_warnings = []
     rss_fields = {
         'max_episodes', 'only_expose_processed_episodes', 'title_override',
         'description_override',
@@ -1413,7 +1515,7 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
         'title_skip_action', 'min_duration_seconds', 'max_duration_seconds',
         'title', 'author', 'explicit', 'categories',
         'p20_channel_json', 'description', 'chapters_in_notes',
-        'review_links_in_notes',
+        'review_links_in_notes', 'processing_summary_in_notes',
     }
     with common.post_commit_scope() as _deferred:
         try:
@@ -1441,6 +1543,8 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
                     'typesafe_api_key': 'typesafe',
                     'systemone_api_key': 'systemone-compatible',
                 }
+                sync_before = {i.prefix: i.identity(db) for i in SYNC_INTEGRATIONS
+                               if any(key.startswith(i.prefix) for key in settings)}
                 for key, value in settings.items():
                     if key in phase_applied_setting_keys:
                         continue
@@ -1469,6 +1573,10 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
                         db.set_setting(key, _setting_for_key(key, value), is_default=False)
                         if key == 'community_snapshots_keep':
                             db.prune_community_snapshots()
+                for integration in SYNC_INTEGRATIONS:
+                    if integration.prefix in sync_before:
+                        _apply_sync_side_effects(
+                            integration, db, conn, settings, sync_before[integration.prefix], sync_warnings)
                 if fx_rate is not None:
                     for key, value in {
                         'provider_budget_display_currency': fx_rate.currency,
@@ -1541,6 +1649,7 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
                         updates.pop('source_url', None)
                         db.update_podcast(slug, conn=conn, **updates)
                         changed_feeds.append(slug)
+                        mode_before[slug] = dict(current_row)
                         if rss_fields & updates.keys():
                             refresh_slugs.add(slug)
                         if ('queue_priority' in updates
@@ -1578,15 +1687,17 @@ def apply_config(db, document, scope, selected_feeds, preview_token):
     if previous_calibration is not None:
         ad_detection.finish_settings_payload_after_commit(db, changed_stages, previous_calibration)
     warnings = _after_feed_commit(
-        db, changed_feeds + added_feeds, priority_changes, refresh_slugs)
+        db, changed_feeds + added_feeds, priority_changes, refresh_slugs, mode_before)
+    warnings.extend(sync_warnings)
+    warnings.extend(i.imported_off_warning for i in SYNC_INTEGRATIONS if settings.get(i.enabled_key) in (True, 'true'))
     return {'message': 'Configuration imported', 'addedFeeds': added_feeds,
             'updatedFeeds': changed_feeds, 'warnings': warnings}
 
 
-def _after_feed_commit(db, slugs, priority_changes, refresh_slugs):
+def _after_feed_commit(db, slugs, priority_changes, refresh_slugs, mode_before):
     if not slugs:
         return []
-    from main_app.feeds import invalidate_feed_cache, refresh_rss_feed
+    from main_app.feeds import invalidate_feed_cache, on_feed_mode_changed, refresh_rss_feed
     warnings = []
     invalidate_feed_cache()
     for podcast_id, priority in priority_changes:
@@ -1595,13 +1706,15 @@ def _after_feed_commit(db, slugs, priority_changes, refresh_slugs):
         except Exception:
             warnings.append('Pending queue priorities could not be refreshed.')
     for slug in slugs:
-        if slug not in refresh_slugs:
+        if slug not in refresh_slugs and slug not in mode_before:
             continue
         try:
-            db.update_podcast_etag(slug, None, None)
             podcast = db.get_podcast_row(slug)
-            if podcast:
-                outcome = refresh_rss_feed(slug, podcast.get('source_url'), force=True)
+            outcome = on_feed_mode_changed(slug, mode_before[slug], podcast) if slug in mode_before and podcast else None
+            if outcome is None and slug in refresh_slugs:
+                db.update_podcast_etag(slug, None, None)
+                outcome = refresh_rss_feed(slug, podcast.get('source_url'), force=True) if podcast else None
+            if outcome is not None:
                 if not outcome.success:
                     warnings.append('One or more served feeds could not be refreshed after commit.')
         except Exception:

@@ -11,6 +11,9 @@ import sys
 import threading
 import time
 import uuid
+from base_url import close_scope, get_base_url, open_scope
+from utils.feed_listener import FeedListenerMiddleware, is_feed_listener_request
+from utils.feed_port import configured_feed_port
 from utils.session_defaults import _default_session_cookie_secure
 from utils.paths import resolve_data_dir
 from utils.trusted_proxy import PeerGatedProxyFix, parse_trusted_networks
@@ -30,7 +33,7 @@ import defusedxml
 # xml.sax, so this also hardens RSS ingestion.
 defusedxml.defuse_stdlib()
 
-from flask import Flask, request
+from flask import Flask, Response, abort, g, request
 from flask_compress import Compress
 
 import config
@@ -120,7 +123,7 @@ from maintenance_lock import acquire_runtime_lock
 from storage import Storage
 from diagnostic_log import install as install_diagnostic_log
 from rss_parser import RSSParser
-from transcriber import Transcriber
+from transcriber import Transcriber, helper as transcription_helper
 from ad_detector import AdDetector
 from audio_processor import AudioProcessor
 from database import Database
@@ -129,7 +132,7 @@ from audio_analysis import AudioAnalyzer
 from sponsor_service import SponsorService
 from status_service import StatusService
 from pattern_service import PatternService
-from secrets_crypto import migrate_plaintext_secrets
+from secrets_crypto import ensure_generated_key, migrate_plaintext_secrets
 from utils.subprocess_registry import terminate_all
 
 # Initialize components
@@ -244,6 +247,7 @@ get_private_feed_hosts()  # logs invalid MINUSPOD_PRIVATE_FEED_HOSTS entries onc
 # passphrase. Idempotent on ``enc:v1:`` rows, so racing gunicorn workers cannot
 # corrupt the DB; backup filenames include PID and a UUID suffix.
 try:
+    ensure_generated_key(db)
     migrate_plaintext_secrets(db)
 except Exception as e:
     audio_logger.warning(f"Secret migration failed: {e}")
@@ -376,6 +380,12 @@ def graceful_shutdown(signum, frame):
             logger.info("Released background leader lock")
         except Exception as exc:
             logger.warning("Failed to release background leader lock: %s", exc)
+
+    # Final at the client first, so a loader waiting on the helper cannot spawn a new one while the registry kills it.
+    try:
+        transcription_helper.get_client().terminate('shutdown')
+    except Exception as exc:
+        logger.warning("transcription helper shutdown failed: %s", exc)
 
     try:
         terminate_all(timeout=5.0)
@@ -526,6 +536,11 @@ class _UrlPrefixMiddleware:
 
 app.wsgi_app = _UrlPrefixMiddleware(app.wsgi_app)
 
+# Outermost, so forwarded headers cannot change which port a request is judged on.
+_feed_port = configured_feed_port()
+if _feed_port:
+    app.wsgi_app = FeedListenerMiddleware(app.wsgi_app, _feed_port)
+
 # Session configuration for authentication
 app.secret_key = os.environ.get('SECRET_KEY') or get_or_create_secret_key()
 app.config['SESSION_COOKIE_SECURE'] = _default_session_cookie_secure()
@@ -560,7 +575,9 @@ compress.init_app(app)
 
 # Import and register API blueprint
 from api import api as api_blueprint, init_limiter, limiter, register_api_routing_errors
-from api.auth_state import load_request_auth
+from api.auth_state import (
+    announce_generated_setup_token, cookie_auth, ensure_generated_setup_token, load_request_auth, session_cookie_secure,
+)
 from main_app.session_interface import IdleExpiryCookieSessionInterface
 app.session_interface = IdleExpiryCookieSessionInterface()
 app.register_blueprint(api_blueprint)
@@ -577,11 +594,21 @@ def _attach_request_id():
     g.request_id = inbound[:128] if inbound else uuid.uuid4().hex[:16]
 
 
+# A url_value_preprocessor because blueprint URL preprocessors can answer before any before_request hook.
+@app.url_value_preprocessor
+def _gate_feed_listener(endpoint, values):
+    """On the feed-only port, 404 everything but GET/HEAD of the allowlisted feed endpoints."""
+    if is_feed_listener_request() and not (
+            request.method in ('GET', 'HEAD') and endpoint in FEED_LISTENER_ENDPOINTS):
+        abort(Response(status=404))
+
+
 @app.before_request
 def _check_session():
     """Reset this request's auth state and mark it for one check on first use; anonymous pages read no settings."""
     # Public feed endpoints never read the session, so their responses stay cacheable.
-    load_request_auth(check=request.endpoint not in PUBLIC_FEED_ENDPOINTS)
+    load_request_auth(
+        check=request.endpoint not in PUBLIC_FEED_ENDPOINTS and not is_feed_listener_request())
 
 
 init_limiter(app)
@@ -603,6 +630,17 @@ def _echo_request_id(response):
     return response
 
 
+@app.before_request
+def _open_base_url_scope():
+    """One base-URL settings read per request, shared by feed URLs and the cookie Secure flag."""
+    g.base_url_scope_token = open_scope()
+
+
+@app.teardown_request
+def _close_base_url_scope(_exc):
+    close_scope(g.pop('base_url_scope_token', None))
+
+
 @app.after_request
 def _apply_csrf_cookie(response):
     """Mint a CSRF cookie alongside the session cookie so the frontend can set
@@ -616,9 +654,12 @@ def _apply_csrf_cookie(response):
     from flask import request
     from api.csrf import apply_csrf_cookie
     from main_app.routes import PUBLIC_FEED_ENDPOINTS
-    if request.endpoint in PUBLIC_FEED_ENDPOINTS:
+    if request.endpoint in PUBLIC_FEED_ENDPOINTS or is_feed_listener_request():
         return response
     cookie_secure = app.config.get('SESSION_COOKIE_SECURE', True)
+    state = cookie_auth()
+    if state is not None and state.signed_in:
+        cookie_secure = session_cookie_secure(cookie_secure)
     return apply_csrf_cookie(response, cookie_secure)
 
 
@@ -662,7 +703,7 @@ def _apply_security_headers(response):
     return response
 
 # Register routes from routes module
-from main_app.routes import PUBLIC_FEED_ENDPOINTS, register_routes
+from main_app.routes import FEED_LISTENER_ENDPOINTS, PUBLIC_FEED_ENDPOINTS, register_routes
 register_routes(app)
 limiter.exempt(app.view_functions['serve_ui'])
 
@@ -745,6 +786,9 @@ def _startup():
         reset_stuck_processing_episodes()
         reconcile_startup_state(db)
         community_outbox.release_stranded(db)
+        announce_generated_setup_token(db)
+    else:
+        ensure_generated_setup_token(db)
 
     # Register signal handlers for graceful shutdown (every worker needs them).
     for shutdown_signal in (signal.SIGTERM, signal.SIGINT):
@@ -757,7 +801,7 @@ def _startup():
     if _background_threads_enabled():
         stall_watchdog.start()
 
-    base_url = os.getenv('BASE_URL', 'http://localhost:8000')
+    base_url = get_base_url(db)
 
     if is_leader:
         from utils.app_version import APP_VERSION
@@ -801,6 +845,8 @@ def _startup():
         db_backup_service.warn_if_dest_unusable(db)
 
         if _background_threads_enabled():
+            # A restart may follow a database restore, so make the sync compare once.
+            db.bump_gpodder_change()
             # Start background RSS refresh thread
             refresh_thread = threading.Thread(target=background_rss_refresh, daemon=True)
             refresh_thread.start()

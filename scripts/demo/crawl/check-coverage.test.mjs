@@ -17,4 +17,7 @@ test('wildcards match one segment and allow list may use wildcards', () => {
   assert.deepEqual(uncovered(['/feeds/*/ad-distribution'], ['/feeds/a/b/ad-distribution']), ['/feeds/*/ad-distribution']);
   assert.deepEqual(uncovered(['/cue-templates/*/export'], []), []);
   assert.deepEqual(uncovered(['/auth/tokens'], []), []);
+  assert.deepEqual(uncovered(['/settings/gpodder/devices'], []), []);
+  assert.deepEqual(uncovered(['/settings/audiobookshelf/libraries'], []), []);
+  assert.deepEqual(uncovered(['/setup/state', '/setup/encryption-key'], []), []);
 });

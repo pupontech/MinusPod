@@ -1,13 +1,15 @@
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Plus } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import CollapsibleSection from '../../components/CollapsibleSection';
 import Checkbox from '../../components/Checkbox';
-import { setPassword, removePassword, AuthStatus, SetupAccess } from '../../api/auth';
+import { setPassword, removePassword, AuthStatus, SetupAccess, SetupTokenSource } from '../../api/auth';
 import { API_TOKENS_QUERY_KEY, listApiTokens } from '../../api/apiTokens';
 import { getSettings, updateSettings } from '../../api/settings';
 import { getErrorMessage } from '../../api/client';
+import { SETUP_STATE_QUERY_KEY, getSetupState } from '../../api/setup';
+import EncryptionKeyReveal from './EncryptionKeyReveal';
 import DraftNumberInput, { parseOptionalNumber } from '../../components/DraftNumberInput';
 import { tableBody, tableCard, tableHead, tableRow, td, th } from '../../components/tableStyles';
 import { btnBase, btnLg, btnPrimary, btnSecondary, btnOutline, btnDestructiveOutline } from '../../components/buttonStyles';
@@ -15,9 +17,10 @@ import { inputBase, labelBase } from '../../components/fieldStyles';
 import { subHeading } from '../../components/pageStyles';
 import { uiUrl } from '../../urlPrefix';
 import { DemoDisabled } from '../../components/DemoDisabled';
+import { IS_DEMO } from '../../demo/flag';
 import { limitsOf } from '../../utils/settingLimits';
 import NewPasswordFields from '../../components/NewPasswordFields';
-import { SetupTokenField, SetupUnavailable, setupErrorMessage } from '../../components/SetupAccess';
+import { SetupTokenCleanup, SetupTokenField, SetupUnavailable, setupErrorMessage } from '../../components/SetupAccess';
 import { MIN_PASSWORD_LENGTH, validateNewPassword } from '../../utils/passwordRules';
 import ApiTokensBlock from './ApiTokensBlock';
 
@@ -72,6 +75,7 @@ interface SecuritySectionProps {
   cryptoReady?: boolean;
   isPasswordSet: boolean;
   setupAccess?: SetupAccess | null;
+  setupTokenSource?: SetupTokenSource | null;
   logout: () => Promise<void>;
   refreshStatus: () => Promise<AuthStatus>;
   plaintextSecretsCount?: number;
@@ -80,6 +84,7 @@ interface SecuritySectionProps {
 function SecuritySection({
   isPasswordSet,
   setupAccess = null,
+  setupTokenSource = null,
   logout,
   refreshStatus,
   cryptoReady = false,
@@ -97,6 +102,15 @@ function SecuritySection({
     queryFn: listApiTokens,
     enabled: isPasswordSet,
   });
+
+  const { data: setupState } = useQuery({
+    queryKey: SETUP_STATE_QUERY_KEY,
+    queryFn: getSetupState,
+    enabled: isPasswordSet && !IS_DEMO,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const generatedKey = setupState?.encryptionKey.source === 'generated';
 
   const blockedAgents = settings?.jitBlockedUserAgents?.value ?? [];
   const [addingAgent, setAddingAgent] = useState(false);
@@ -185,7 +199,7 @@ function SecuritySection({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+  const [passwordSuccess, setPasswordSuccess] = useState<ReactNode>(null);
   const [isChangingPassword, setIsChangingPassword] = useState(false);
   const [revokeTokens, setRevokeTokens] = useState(true);
   const [setupToken, setSetupToken] = useState('');
@@ -213,7 +227,7 @@ function SecuritySection({
       if (newPassword) {
         await setPassword(newPassword, currentPassword, isPasswordSet ? revokeTokens : undefined, needsToken ? setupToken.trim() : undefined);
         setPasswordSuccess(isPasswordSet ? 'Password changed.'
-          : needsToken ? 'Password set. Remove MINUSPOD_SETUP_TOKEN from .env and restart MinusPod so the token is no longer active.'
+          : needsToken && setupTokenSource !== 'generated' ? <>Password set. <SetupTokenCleanup /></>
           : 'Password set.');
       } else {
         await removePassword(currentPassword);
@@ -255,8 +269,8 @@ function SecuritySection({
         <div className="mb-4 p-3 rounded-lg bg-warning/10 border border-warning/20">
           <p className="text-sm text-warning">
             {cryptoReady
-              ? 'The master passphrase encrypts stored API keys but does not restrict access to this app; anyone with network access still has full control. Set a password below to protect it.'
-              : 'This instance has no password, so anyone with network access has full control: they can read everything, change settings, delete feeds, and download a complete database backup. Set a password below to protect it.'}
+              ? 'The master passphrase encrypts stored API keys but does not limit access to the app. Set a password below to protect it.'
+              : 'No password is set, so anyone with network access has full control, including settings, feeds and database backups. Set a password below.'}
           </p>
         </div>
       )}
@@ -285,7 +299,7 @@ function SecuritySection({
             </div>
           )}
 
-          {needsToken && <SetupTokenField value={setupToken} onChange={setSetupToken} disabled={isChangingPassword} />}
+          {needsToken && <SetupTokenField value={setupToken} onChange={setSetupToken} disabled={isChangingPassword} source={setupTokenSource} />}
 
           <NewPasswordFields
             newPassword={newPassword}
@@ -412,6 +426,20 @@ function SecuritySection({
           </div>
         )}
 
+        {generatedKey && (
+          <div className="mb-4 space-y-3">
+            <p className="text-sm text-muted-foreground">
+              MinusPod generated this key and keeps a copy in the data folder. You need it to restore an encrypted database backup.
+            </p>
+            {!setupState?.encryptionKey.backupAcknowledged && (
+              <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
+                You have not confirmed that you saved this key. Show it and store a copy somewhere safe.
+              </div>
+            )}
+            <EncryptionKeyReveal />
+          </div>
+        )}
+
         {cryptoReady && <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning space-y-2">
           <p>Stop every MinusPod worker before rotating the master passphrase.</p>
           <p>Run <code className="font-mono break-all">python scripts/rotate_master_passphrase.py</code>, update the container environment, then restart all workers together.</p>
@@ -422,7 +450,7 @@ function SecuritySection({
       <div className="mt-6 pt-6 border-t border-border">
         <h3 className={`${subHeading} mb-1`}>Agents that skip processing</h3>
         <p className="text-sm text-muted-foreground mb-4">
-          Agents listed here get the original audio instead of triggering processing. Case-insensitive, matches anywhere in the agent string. Start a pattern with ^ to match only the beginning, for example ^atc/.
+          Matching agents get the original audio and do not trigger processing. Case-insensitive; matches anywhere unless the pattern starts with ^.
         </p>
         <div className="mb-2 space-y-2">
           {blockedAgents.length === 0 ? (

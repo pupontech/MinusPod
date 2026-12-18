@@ -26,6 +26,7 @@ import run_context
 from processing_schedule import schedule_state
 from reprocess_modes import (
     REPROCESS_MODE_NEEDS_TRANSCRIPT, batch_clear_episodes_for_mode, clear_episode_for_mode, reset_episode_for_reprocess,
+    user_request_columns,
 )
 from utils.constants import EpisodeStatus
 from utils.markers import overlaps_any_span
@@ -254,6 +255,7 @@ def reprocess_all_episodes(slug):
                 status=EpisodeStatus.PENDING.value,
                 reprocess_mode=mode,
                 reprocess_requested_at=utc_now_iso(),
+                **user_request_columns(mode),
                 **EPISODE_FRESH_START,
             )
 
@@ -394,7 +396,8 @@ def bulk_episode_action(slug):
             now_str = utc_now_iso()
             queued = db.batch_set_episodes_pending(slug, eligible_ids,
                                                     reprocess_mode=mode,
-                                                    reprocess_requested_at=now_str)
+                                                    reprocess_requested_at=now_str,
+                                                    extra_columns=user_request_columns(mode))
             if queued:
                 enqueue_ids = eligible_ids
 
@@ -749,7 +752,7 @@ def get_processing_episodes():
         if match:
             match['title'] = job.title or match['title']
             match['podcast'] = job.podcast_name or match['podcast']
-            match['startedAt'] = job.started_at
+            match['startedAt'] = epoch_to_iso(job.started_at)
             match['stage'] = job.stage
         else:
             episodes.append({
@@ -757,7 +760,7 @@ def get_processing_episodes():
                 'slug': job.slug,
                 'title': job.title or 'Unknown',
                 'podcast': job.podcast_name or job.slug,
-                'startedAt': job.started_at,
+                'startedAt': epoch_to_iso(job.started_at),
                 'stage': job.stage,
             })
 
@@ -1228,8 +1231,8 @@ def _reprocess_episode_with_mode(slug, episode_id, legacy=False):
     # it cannot run without one. Mirror retry-ad-detection's guard.
     if REPROCESS_MODE_NEEDS_TRANSCRIPT[mode] and not db.has_transcript(slug, episode_id):
         return error_response(
-            'No transcript available for LLM-only reprocess. '
-            'Use "reprocess" or "full" to re-transcribe first.', 400)
+            'No Whisper transcript for LLM-only reprocess. '
+            'Use "reprocess" or "full" first.', 400)
 
     if mode_spec['preconditions']:
         err = mode_spec['preconditions'](db, slug, episode_id, episode)

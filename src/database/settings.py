@@ -16,6 +16,7 @@ from config import (
     TAIL_RETRANSCRIBE_MIN_SECONDS, TAIL_RETRANSCRIBE_MAX_SECONDS,
     PRICING_OVERRIDE_OPTIONAL, PRICING_OVERRIDE_REQUIRED,
     AUTO_PROCESS_MAX_AGE_HOURS_BOUNDS, AUTO_PROCESS_MAX_AGE_HOURS_DEFAULT,
+    FEED_ADD_BACKFILL_COUNT_BOUNDS, FEED_ADD_BACKFILL_COUNT_DEFAULT,
     normalize_model_key, ENV_BACKED_SETTINGS, resolve_env_backed_default,
     coerce_bool_setting, get_env_backed_int,
     STAGE_TUNABLE_DEFAULTS,
@@ -39,13 +40,13 @@ from config import (
     LOCAL_UPLOAD_MAX_MB_MIN, LOCAL_UPLOAD_MAX_MB_MAX, LOCAL_UPLOAD_MAX_MB_DEFAULT,
     LOCAL_MODEL_IDLE_UNLOAD_SECONDS_DEFAULT,
     MIN_CONTENT_BETWEEN_ADS_SECONDS,
-    MAX_AD_DURATION, MAX_AD_DURATION_CONFIRMED, MAX_AD_DURATION_WINDOW,
+    MAX_AD_DURATION, MAX_AD_DURATION_CONFIRMED, MAX_AD_DURATION_WINDOW, MAX_UNCORROBORATED_CUT_SHARE,
     REVIEW_MAX_BOUNDARY_SHIFT_DEFAULT,
     AUDIO_CUE_FREQ_MIN_HZ, AUDIO_CUE_FREQ_MAX_HZ, AUDIO_CUE_PROMINENCE_DB,
     AUDIO_CUE_MIN_CONFIDENCE, AUDIO_CUE_TEMPLATE_SCORE,
     AUDIO_CUE_FORMANT_ATTEN_DB,
     AUDIO_CUE_SNAP_CONFIDENCE, AUDIO_CUE_SNAP_LEAD_SECONDS,
-    AUDIO_CUE_SNAP_LAG_SECONDS,
+    AUDIO_CUE_SNAP_LAG_SECONDS, AUDIO_CUE_BLOCK_REACH_SECONDS,
     AUDIO_CUE_CAPTURE_MIN_SECONDS, AUDIO_CUE_CAPTURE_MAX_SECONDS,
     AUDIO_CUE_CAPTURE_MAX_INTRO_SECONDS, AUDIO_CUE_CAPTURE_MAX_OUTRO_SECONDS,
     AUDIO_CUE_PAIR_CONFIDENCE, AUDIO_CUE_PAIR_MIN_BREAK_SECONDS,
@@ -113,6 +114,29 @@ def _int_in_range(bounds: tuple[int, int]) -> Callable[[str], bool]:
         except (TypeError, ValueError):
             return False
     return check
+
+
+def _gpodder_device_id_valid(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r'[\w.-]{1,64}', value) is not None
+
+
+GPODDER_MAX_TARGET_DEVICES = 20
+GENERATED_SETUP_TOKEN_KEY = 'generated_setup_token'
+ID_MAX_CHARS = 200
+
+
+def _resource_id_valid(value: str) -> bool:
+    """An id copied from another server: empty, or up to ID_MAX_CHARS characters with no whitespace."""
+    return isinstance(value, str) and len(value) <= ID_MAX_CHARS and not any(c.isspace() for c in value)
+
+
+def _gpodder_devices_valid(value: str) -> bool:
+    try:
+        devices = json.loads(value)
+    except (TypeError, ValueError):
+        return False
+    return (isinstance(devices, list) and len(devices) <= GPODDER_MAX_TARGET_DEVICES
+            and all(_gpodder_device_id_valid(d) for d in devices))
 
 
 def _float_in_range(bounds: tuple[float, float]) -> Callable[[str], bool]:
@@ -272,6 +296,7 @@ class SettingSpec:
                     validator) via resolve_env_backed_default(key), so these specs
                     carry no default/env of their own.
     seeded:         _seed_default_settings inserts this key.
+    run_state:      instance-local run state of a sync integration: not exported, not in the demo snapshot.
     resettable:     False = reset_setting() refuses. feed_auth_key and the
                     *_prompt_override keys are deliberately not resettable; check
                     the original exclusion rationale before flipping.
@@ -282,7 +307,7 @@ class SettingSpec:
     payload_kind:   coercion for the defaults block: str|bool|int|float.
     payload_factory: overrides payload_kind coercion entirely.
     refresh_default: re-seed from the shipped default on startup while the row is
-                    still is_default, so installs pick up improved shipped prompts.
+                    still is_default, so installs pick up a changed shipped default.
                     A user-edited row (is_default = 0) is never touched.
     validator:      checked against the resolved `env` value only; a failing value
                     is ignored (falls back to `default`) with one warning log.
@@ -297,6 +322,7 @@ class SettingSpec:
     env_backed: bool = False
     seeded: bool = False
     resettable: bool = True
+    run_state: bool = False
     in_ad_reset: bool = False
     in_youtube_reset: bool = False
     payload_key: str | None = None
@@ -465,7 +491,7 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
 
     # Ad reviewer (seeded; only the prompts are resettable)
     'enable_ad_review': SettingSpec(
-        default='false', seeded=True, resettable=False,
+        default='true', seeded=True, resettable=False,
         payload_key='enableAdReview', payload_kind='bool'),
     'review_model': SettingSpec(
         default='same_as_pass', seeded=True, resettable=False,
@@ -628,6 +654,10 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'hold_for_review': SettingSpec(
         default='0', seeded=True, resettable=False,
         payload_key='holdForReview', payload_kind='bool'),
+    # Global default: word-gap snap, sparse-hole repair, edge fade. Off keeps cut edges as before.
+    'precise_cut_edges': SettingSpec(
+        default='false', seeded=True, resettable=False,
+        payload_key='preciseCutEdges', payload_kind='bool'),
     # Seed-sponsors toggles (issue: hushpod adoption). One per prompt that
     # takes the dynamic sponsor block; off renders that prompt with an empty
     # {sponsor_database}. All default on to preserve current behavior.
@@ -680,6 +710,12 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'review_links_in_notes': SettingSpec(
         default='false', seeded=True, in_ad_reset=True,
         payload_key='reviewLinksInNotes', payload_kind='bool'),
+    'processing_summary_in_notes': SettingSpec(
+        default='false', seeded=True, in_ad_reset=True,
+        payload_key='processingSummaryInNotes', payload_kind='bool'),
+    'use_publisher_assets': SettingSpec(
+        default='false', seeded=True, in_ad_reset=True,
+        payload_key='usePublisherAssets', payload_kind='bool'),
     'skip_second_pass': SettingSpec(
         default='false', seeded=True, in_ad_reset=True,
         payload_key='skipSecondPass', payload_kind='bool'),
@@ -746,6 +782,7 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
         payload_key='whisperApiTimeoutSeconds', payload_kind='int'),
     'local_model_idle_unload_seconds': SettingSpec(
         default=str(LOCAL_MODEL_IDLE_UNLOAD_SECONDS_DEFAULT), seeded=True, in_ad_reset=True,
+        refresh_default=True,
         payload_key='localModelIdleUnloadSeconds', payload_kind='int'),
     'transcribe_max_chunk_seconds': SettingSpec(
         default='600', seeded=True, in_ad_reset=True,
@@ -787,12 +824,45 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
         resettable=False, constraint=SETTING_CONSTRAINTS['community_sync_slot']),
     'community_consent': SettingSpec(
         resettable=False, constraint=SETTING_CONSTRAINTS['community_consent']),
-    'community_sync_cursor': SettingSpec(default='0', resettable=False),
-    **{key: SettingSpec(resettable=False) for key in (
+    'community_sync_cursor': SettingSpec(default='0', resettable=False, run_state=True),
+    **{key: SettingSpec(resettable=False, run_state=True) for key in (
         'community_sync_full_pending', 'community_sync_last_success_at', 'community_sync_last_changed',
         'community_sync_retry_at', 'community_ad_scopes_version', 'community_sync_languages',
         'community_server_reachable', 'community_server_checked_at', 'community_server_contract', 'community_server_contract_checked_at',
         'community_server_hold_until', 'community_server_hold_since', 'community_server_changed')},
+    # gPodder sync: user settings are seeded, run state is not; the route names the API fields.
+    **{key: SettingSpec(default=default, seeded=True, validator=validator, constraint=SETTING_CONSTRAINTS.get(key))
+       for key, default, validator in (
+           ('gpodder_enabled', 'false', _one_of('true', 'false')),
+           ('gpodder_server_url', '', None),
+           ('gpodder_username', '', None),
+           ('gpodder_device_id', 'minuspod', _gpodder_device_id_valid),
+           ('gpodder_target_devices', '[]', _gpodder_devices_valid),
+           ('gpodder_sync_subscribed', 'true', _one_of('true', 'false')),
+           ('gpodder_sync_youtube', 'true', _one_of('true', 'false')),
+           ('gpodder_sync_local', 'false', _one_of('true', 'false')),
+           ('gpodder_sync_recents', 'false', _one_of('true', 'false')),
+           ('gpodder_replace_originals', 'false', _one_of('true', 'false')),
+           ('gpodder_settle_seconds', '30', None),
+           ('gpodder_full_check_hours', '24', None))},
+    **{key: SettingSpec(resettable=False, run_state=True) for key in (
+        'gpodder_change_seq', 'gpodder_changed_at', 'gpodder_synced_seq', 'gpodder_identity',
+        'gpodder_last_success_at', 'gpodder_last_error', 'gpodder_attempts',
+        'gpodder_next_attempt_at', 'gpodder_device_registered', 'gpodder_last_check_at')},
+    # Audiobookshelf sync: user settings are seeded, run state is not; the route names the API fields.
+    **{key: SettingSpec(default=default, seeded=True, validator=validator, constraint=SETTING_CONSTRAINTS.get(key))
+       for key, default, validator in (
+           ('abs_enabled', 'false', _one_of('true', 'false')),
+           ('abs_server_url', '', None),
+           ('abs_library_id', '', _resource_id_valid),
+           ('abs_folder_id', '', _resource_id_valid),
+           ('abs_sync_subscribed', 'true', _one_of('true', 'false')),
+           ('abs_sync_youtube', 'true', _one_of('true', 'false')),
+           ('abs_sync_local', 'false', _one_of('true', 'false')),
+           ('abs_max_episodes_to_keep', '0', None),
+           ('abs_remove_on_delete', 'false', _one_of('true', 'false')))},
+    **{key: SettingSpec(resettable=False, run_state=True) for key in (
+        'abs_enabled_at', 'abs_identity', 'abs_last_error', 'abs_last_success_at', 'abs_next_attempt_at', 'abs_attempts')},
     'parakeet_cpu_workers': SettingSpec(
         default='1', seeded=True, in_ad_reset=True,
         payload_key='parakeetCpuWorkers', payload_kind='int',
@@ -840,6 +910,9 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'vad_gap_detection_enabled': SettingSpec(
         default='true', env='VAD_GAP_DETECTION_ENABLED', in_ad_reset=True,
         payload_key='vadGapDetectionEnabled', payload_kind='bool'),
+    'vad_gap_cut_speechless_adjacent': SettingSpec(
+        default='false', in_ad_reset=True,
+        payload_key='vadGapCutSpeechlessAdjacent', payload_kind='bool'),
     'vad_gap_start_min_seconds': SettingSpec(
         default='3.0', env='VAD_GAP_START_MIN_SECONDS', in_ad_reset=True,
         payload_key='vadGapStartMinSeconds', payload_kind='float'),
@@ -865,6 +938,10 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'max_ad_duration_confirmed_seconds': SettingSpec(
         default=str(MAX_AD_DURATION_CONFIRMED),
         payload_key='maxAdDurationConfirmedSeconds', payload_kind='float'),
+    # Percent of an episode that uncorroborated cuts may remove before they are held; 0 disables.
+    'max_uncorroborated_cut_share': SettingSpec(
+        default=str(MAX_UNCORROBORATED_CUT_SHARE),
+        payload_key='maxUncorroboratedCutShare', payload_kind='float'),
     # Longest single ad one LLM detection window may report; a feed's max ad
     # duration caps raise it for that feed.
     'max_llm_window_ad_seconds': SettingSpec(
@@ -902,6 +979,10 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
         default=str(AUTO_PROCESS_MAX_AGE_HOURS_DEFAULT), seeded=True,
         validator=_int_in_range(AUTO_PROCESS_MAX_AGE_HOURS_BOUNDS),
         payload_key='autoProcessMaxAgeHours', payload_kind='int'),
+    'feed_add_backfill_count': SettingSpec(
+        default=str(FEED_ADD_BACKFILL_COUNT_DEFAULT), seeded=True,
+        validator=_int_in_range(FEED_ADD_BACKFILL_COUNT_BOUNDS),
+        payload_key='feedAddBackfillCount', payload_kind='int'),
     'feed_auth_enabled': SettingSpec(
         env_backed=True,
         payload_key='feedAuthEnabled',
@@ -1073,6 +1154,9 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'audio_cue_snap_lag_seconds': SettingSpec(
         default=str(AUDIO_CUE_SNAP_LAG_SECONDS), in_ad_reset=True,
         payload_key='audioCueSnapLagSeconds', payload_kind='float'),
+    'audio_cue_block_reach_seconds': SettingSpec(
+        default=str(AUDIO_CUE_BLOCK_REACH_SECONDS), in_ad_reset=True,
+        payload_key='audioCueBlockReachSeconds', payload_kind='float'),
     'audio_cue_capture_min_seconds': SettingSpec(
         default=str(AUDIO_CUE_CAPTURE_MIN_SECONDS), in_ad_reset=True,
         payload_key='audioCueCaptureMinSeconds', payload_kind='float'),
@@ -1168,6 +1252,12 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'held_widen_seconds': SettingSpec(
         default='0', seeded=True, in_ad_reset=True,
         payload_key='heldWidenSeconds', payload_kind='float'),
+    'cut_edge_pause_drop_db': SettingSpec(
+        default='15', seeded=True, in_ad_reset=True,
+        payload_key='cutEdgePauseDropDb', payload_kind='float'),
+    'cut_edge_crossfade_ms': SettingSpec(
+        default='40', seeded=True, in_ad_reset=True,
+        payload_key='cutEdgeCrossfadeMs', payload_kind='float'),
 
     # First retry level when a window exhausts its output budget on reasoning.
     'reasoning_fallback_level': SettingSpec(
@@ -1297,6 +1387,19 @@ def registry_current_value(db, key: str) -> str | None:
     return registry_default(key)
 
 
+def registry_bool(db, key: str) -> bool:
+    """`registry_current_value` read as a bool."""
+    return str(registry_current_value(db, key)).strip().lower() == 'true'
+
+
+def registry_int(db, key: str) -> int:
+    """`registry_current_value` read as an int; 0 when not numeric."""
+    try:
+        return int(registry_current_value(db, key))
+    except (TypeError, ValueError):
+        return 0
+
+
 def registry_get_default(key: str) -> Any:
     """Python-typed default for the GET /settings 'defaults' block."""
     spec = SETTINGS_REGISTRY[key]
@@ -1345,6 +1448,7 @@ def iter_refreshable_defaults():
 
 
 HOLD_FOR_REVIEW_UPGRADE_MARKER = 'hold_for_review_default_upgrade'
+ENABLE_AD_REVIEW_GATE = 'enable_ad_review_default_on_v1'
 
 
 def migration_recorded(conn, name: str) -> bool:
@@ -1451,6 +1555,13 @@ class SettingsMixin:
             return int(float(v))
         except (TypeError, ValueError):
             return default
+
+    def settings_with_prefix(self, prefix: str) -> dict[str, str]:
+        """Every settings row whose key starts with `prefix`, as key to value, in one query."""
+        rows = self.get_connection().execute(
+            "SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\'",
+            (prefix.replace('\\', '\\\\').replace('_', '\\_').replace('%', '\\%') + '%',)).fetchall()
+        return {row['key']: row['value'] for row in rows}
 
     def get_all_settings(self) -> dict[str, Any]:
         """Get all settings as a dictionary."""
@@ -1635,7 +1746,24 @@ class SettingsMixin:
             self._upsert_setting(
                 conn, 'auth_session_generation', str(value), is_default=False
             )
+            if new_hash:
+                # Same transaction as the password, so a crash cannot leave a live token behind it.
+                conn.execute("DELETE FROM settings WHERE key = ?", (GENERATED_SETUP_TOKEN_KEY,))
             return value, revoked
+
+    def get_or_create_generated_setup_token(self, candidate: str) -> str | None:
+        """The stored one-time setup token, storing ``candidate`` if absent; None once a password exists."""
+        with self._settings_write() as conn:
+            password = conn.execute(
+                "SELECT value FROM settings WHERE key = 'app_password'").fetchone()
+            if password is not None and password['value']:
+                return None
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (GENERATED_SETUP_TOKEN_KEY,)).fetchone()
+            if row is not None and row['value']:
+                return row['value']
+            self._upsert_setting(conn, GENERATED_SETUP_TOKEN_KEY, candidate, is_default=False)
+            return candidate
 
     def merge_setting(self, key: str, merge_fn) -> str:
         """Rewrite a setting as merge_fn(stored_value_or_None) -> new value.

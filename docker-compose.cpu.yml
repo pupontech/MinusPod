@@ -33,6 +33,8 @@ services:
     # user: "1000:1000"
     ports:
       - "${MINUSPOD_BIND_ADDRESS:-0.0.0.0}:${MINUSPOD_PORT:-8000}:${MINUSPOD_PORT:-8000}"
+      # Feed-only port, when MINUSPOD_FEED_PORT is set:
+      # - "${MINUSPOD_BIND_ADDRESS:-0.0.0.0}:${MINUSPOD_FEED_PORT}:${MINUSPOD_FEED_PORT}"
     volumes:
       - ./data:/app/data
       # Optional: bake in your own replace.mp3, the sound played where ads were
@@ -46,14 +48,14 @@ services:
       # LLM_PROVIDER: anthropic (default), openrouter, openai-compatible, ollama,
       # typesafe, systemone-compatible, or none (no LLM, no key or model needed)
       - LLM_PROVIDER=${LLM_PROVIDER:-anthropic}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-      - OPENAI_BASE_URL=${OPENAI_BASE_URL}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - OPENAI_MODEL=${OPENAI_MODEL}
-      - TYPESAFE_API_KEY=${TYPESAFE_API_KEY}
-      - SYSTEMONE_API_KEY=${SYSTEMONE_API_KEY}
-      - SYSTEMONE_BASE_URL=${SYSTEMONE_BASE_URL}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-}
+      - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
+      - SYSTEMONE_API_KEY=${SYSTEMONE_API_KEY:-}
+      - SYSTEMONE_BASE_URL=${SYSTEMONE_BASE_URL:-}
 
       # =================================================================
       # Transcription configuration, CPU defaults
@@ -72,10 +74,14 @@ services:
       # =================================================================
       # Server Configuration
       # =================================================================
-      - BASE_URL=${BASE_URL:-http://localhost:8000}
+      # Empty means use the address saved in the app (Setup or Settings).
+      - BASE_URL=${BASE_URL:-}
       # Internal listen port. Default 8000. Useful for host networking or
       # running multiple instances. Ignored when GUNICORN_BIND is set.
       - MINUSPOD_PORT=${MINUSPOD_PORT:-8000}
+      # Optional feed-only port: serves podcast feeds, episodes, chapters and
+      # artwork and nothing else. Point a tunnel here. Unset means off.
+      - MINUSPOD_FEED_PORT=${MINUSPOD_FEED_PORT:-}
       # Log output: text (default, human-readable) or json (one object per
       # line with a level field a shipper can read).
       - LOG_FORMAT=${LOG_FORMAT:-text}
@@ -96,6 +102,8 @@ services:
       - MINUSPOD_MASTER_PASSPHRASE=${MINUSPOD_MASTER_PASSPHRASE:-}
       - MINUSPOD_REQUIRE_AUTH=${MINUSPOD_REQUIRE_AUTH:-true}
       - MINUSPOD_SETUP_TOKEN=${MINUSPOD_SETUP_TOKEN:-}
+      # true: only direct loopback sets the first password without the setup token.
+      - MINUSPOD_SETUP_TOKEN_REQUIRED=${MINUSPOD_SETUP_TOKEN_REQUIRED:-}
       - MINUSPOD_ALLOW_PUBLIC_PROCESSING=${MINUSPOD_ALLOW_PUBLIC_PROCESSING:-false}
 
       # Auto follows BASE_URL. Override only for unusual proxy setups.

@@ -4,7 +4,6 @@ import logging
 import hashlib
 import io
 import math
-import os
 import re
 import threading
 import time
@@ -28,6 +27,7 @@ from feedparser.sanitizer import _sanitize_html as sanitize_html
 from defusedxml.ElementTree import fromstring as defused_fromstring
 
 import feed_schedule
+from base_url import get_base_url, scoped
 import feed_problems
 from utils.circuit_breaker import CircuitBreaker, CircuitBreakerOpen
 from utils.episode_paths import episode_public_url
@@ -115,6 +115,31 @@ def _is_truncation_error(exc) -> bool:
     if exc is None:
         return False
     return any(marker in str(exc).lower() for marker in _TRUNCATION_MARKERS)
+
+
+_ROOT_CLOSE = re.compile(r'</(?:rss|feed|rdf:RDF)\s*>\s*$', re.IGNORECASE)
+_ITEM_CLOSE = re.compile(r'</item\s*>')
+_ENTRY_CLOSE = re.compile(r'</entry\s*>')
+_RDF_ROOT = re.compile(r'<((?:[\w.-]+:)?RDF)[\s>]')
+# Complete sections, or an unterminated trailing one that runs to the end of the body.
+_CDATA_SECTION = re.compile(r'<!\[CDATA\[.*?(?:\]\]>|\Z)', re.DOTALL)
+
+
+def _has_forbidden_construct(header_bytes, log: bool = True) -> bool:
+    """True when the first 64 KB carries a DOCTYPE or ENTITY; logs it unless log is False."""
+    # 64 KB is cheap to lowercase and catches feeds with long comment or iTunes blocks
+    # before the DOCTYPE that a 4 KB window missed.
+    header = header_bytes[:65536].lower()
+    if b'<!doctype' not in header and b'<!entity' not in header:
+        return False
+    if log:
+        construct = 'DOCTYPE' if b'<!doctype' in header else 'ENTITY'
+        logger.warning(
+            "XML forbidden construct in feed: %s",
+            construct,
+            extra={'event': 'xml_forbidden_construct', 'construct': construct},
+        )
+    return True
 
 
 logger = logging.getLogger(__name__)
@@ -366,22 +391,25 @@ def episode_type_line(raw) -> str | None:
 
 
 def item_body_html(raw, *, slug, episode_id, cuts, notes, replacement_duration,
-                   review_links) -> str:
-    """Compose an item body with chapter notes, cut shifts and optional review links."""
+                   review_links, processing_summary: str | None) -> str:
+    """Compose an item body: description, chapter notes, review links, then the processing summary."""
     html = compose_item_description(raw, cuts, notes, replacement_duration=replacement_duration)
     if review_links:
         html = append_review_links(html, slug, episode_id)
+    if processing_summary:
+        html = '\n\n'.join(part for part in (html, processing_summary) if part)
     return html
 
 
 def content_encoded_line(raw, *, slug, episode_id, cuts, notes, replacement_duration,
-                         review_links) -> str:
+                         review_links, processing_summary: str | None) -> str:
     """Build the item <content:encoded> line, or '' when there is no content."""
     if not raw:
         return ''
     html = item_body_html(
         _sanitize_feed_html(raw), slug=slug, episode_id=episode_id, cuts=cuts, notes=notes,
-        replacement_duration=replacement_duration, review_links=review_links)
+        replacement_duration=replacement_duration, review_links=review_links,
+        processing_summary=processing_summary)
     return f'  <content:encoded><![CDATA[{RSSParser._escape_cdata(html)}]]></content:encoded>'
 _RENDER_VERSION_RE = re.compile(r'<!-- minuspod-rss-render-version:(\d+) -->')
 _ENCLOSURE_KEY_RE = re.compile(
@@ -454,20 +482,13 @@ def _note_exception_meta(exc, meta):
 class RSSParser:
     def __init__(self, base_url: str = None):
         self._explicit_base_url = base_url
-        self.base_url = base_url or os.getenv('BASE_URL', 'http://localhost:8000')
+        self.base_url = base_url or get_base_url()
 
     def _resolved_base_url(self) -> str:
-        """Resolve BASE_URL per call (issue #193).
-
-        Order: explicit constructor arg > env > self.base_url > localhost. Resolving per call avoids
-        mutating self.base_url on the parser singleton shared across gunicorn threads.
-        """
+        """The explicit constructor URL, else the effective one; never stored on the shared parser (#193)."""
         if getattr(self, '_explicit_base_url', None) is not None:
             return self._explicit_base_url
-        env = os.getenv('BASE_URL')
-        if env is not None:
-            return env
-        return getattr(self, 'base_url', 'http://localhost:8000')
+        return get_base_url()
 
     def fetch_feed(self, url: str, timeout: int = 30, podcast=None) -> str | None:
         """Fetch RSS feed from URL. Pass podcast to honor its feed UA override."""
@@ -696,19 +717,7 @@ class RSSParser:
                 header_bytes = feed_content.encode('utf-8', errors='ignore')
             else:
                 header_bytes = feed_content
-            # 64 KB is cheap to lowercase and catches feeds with long comment or iTunes blocks
-            # before the DOCTYPE that a 4 KB window missed.
-            header = header_bytes[:65536].lower()
-            if b'<!doctype' in header or b'<!entity' in header:
-                construct = 'DOCTYPE' if b'<!doctype' in header else 'ENTITY'
-                logger.warning(
-                    "XML forbidden construct in feed: %s",
-                    construct,
-                    extra={
-                        'event': 'xml_forbidden_construct',
-                        'construct': construct,
-                    },
-                )
+            if _has_forbidden_construct(header_bytes):
                 return None
 
             # A file-like object stops feedparser treating the body as a URL or path to open.
@@ -734,6 +743,45 @@ class RSSParser:
             return feed
         except Exception as e:
             logger.error(f"Failed to parse RSS feed: {e}")
+            return None
+
+    def parse_truncated_feed(self, feed_content, source: str = None):
+        """(feed, document) of a truncated body's complete leading items, else None."""
+        try:
+            # Same bytes parse_feed hands feedparser: a str as UTF-8, bytes untouched (latin-1 is lossless).
+            if isinstance(feed_content, bytes):
+                text, codec = feed_content.decode('latin-1'), 'latin-1'
+            else:
+                text, codec = feed_content, 'utf-8'
+            if not text:
+                return None
+            # Closing tags inside CDATA are show notes, not structure.
+            masked = _CDATA_SECTION.sub(lambda m: ' ' * len(m.group()), text)
+            if _ROOT_CLOSE.search(masked):
+                return None
+            # parse_feed already logged a forbidden construct for this body.
+            if _has_forbidden_construct(text[:65536].encode(codec, errors='ignore'), log=False):
+                return None
+            rdf = _RDF_ROOT.search(masked[:65536])
+            ends = [m.end() for m in _ITEM_CLOSE.finditer(masked)]
+            closer = '</channel></rss>'
+            if rdf:
+                closer = f'</{rdf.group(1)}>'
+            if not ends:
+                ends = [m.end() for m in _ENTRY_CLOSE.finditer(masked)]
+                closer = '</feed>'
+            if not ends:
+                return None
+            # The cut-off last entry can lack its guid or enclosure, so keep only closed items.
+            document = text[:ends[-1]] + closer
+            payload = document.encode(codec)
+            feed = feedparser.parse(io.BytesIO(payload))
+            # Anything the masking missed (a comment, say) leaves a count mismatch or a malformed prefix.
+            if _is_truncation_error(feed.get('bozo_exception')) or len(feed.entries) != len(ends):
+                return None
+            return feed, (payload if isinstance(feed_content, bytes) else document)
+        except Exception as e:
+            logger.error("Failed to parse truncated RSS feed: source=%s err=%s", source or 'unknown', e)
             return None
 
     @staticmethod
@@ -1135,6 +1183,7 @@ class RSSParser:
             return hashlib.md5(clean_guid.encode(), usedforsecurity=False).hexdigest()[:12]
         return hashlib.md5(episode_url.encode(), usedforsecurity=False).hexdigest()[:12]
 
+    @scoped
     def modify_feed(self, feed_content: str, slug: str, storage=None,
                     max_episodes: int = 300,
                     extra_episodes: list[dict] | None = None,
@@ -1150,8 +1199,10 @@ class RSSParser:
                     chapter_notes: dict[str, str] | None = None,
                     applied_cuts: dict[str, str] | None = None,
                     review_link_ids: set[str] | None = None,
+                    processing_summaries: dict[str, str] | None = None,
                     itunes_block: bool = False,
-                    podcasting2_flags: dict[str, tuple[bool, bool]] | None = None) -> str:
+                    podcasting2_flags: dict[str, tuple[bool, bool]] | None = None,
+                    podcast_row: dict | None = None) -> str:
         """Modify RSS feed to use our server URLs.
 
         Args:
@@ -1160,6 +1211,7 @@ class RSSParser:
             title_override: When non-empty, replaces the channel title (issue #375); episode titles are unaffected.
             description_override: When non-empty, replaces the channel description.
             storage: Optional Storage instance for checking Podcasting 2.0 assets
+            podcast_row: The feed's podcasts row, so the cover token skips a second lookup.
             max_episodes: Max episodes to include in feed (1-500, default 300)
             extra_episodes: Processed episodes from DB to append beyond the cap.
                 Each dict must have: episode_id, title, description, published_at,
@@ -1173,6 +1225,7 @@ class RSSParser:
                 descriptions (#720); empty or None appends nothing.
             applied_cuts: {episode_id: raw applied_cuts_json} used to shift description timestamps.
             review_link_ids: Episode ids whose descriptions get review and rate links.
+            processing_summaries: {episode_id: summary HTML} for episodes whose descriptions get the processing summary.
             itunes_block: Emit itunes:block Yes and drop the upstream value.
             podcasting2_flags: {episode_id: (has_transcript_vtt, has_chapters)}; when given, replaces the per-item storage lookups.
             feed_auth_key: Global feed auth key. When set, enclosure/vtt/chapters URLs carry ``?key=``
@@ -1235,7 +1288,7 @@ class RSSParser:
             # extension, so a "?v=" URL is rejected before fetching. The content-addressed token
             # sits before .jpg (also keeping the Cloudflare .jpg allow rule matching), so apps
             # re-fetch only when the cover or badge changes.
-            version = storage.artwork_version(slug)
+            version = storage.artwork_version(slug, podcast_row)
             # The auth key rides the path token too; both parts are hex, so serving splits on the last hyphen.
             token = '-'.join(p for p in (version, feed_auth_key) if p)
             artwork_url = f"{base}-{token}.jpg" if token else f"{base}.jpg"
@@ -1322,17 +1375,20 @@ class RSSParser:
             cuts = (applied_cuts or {}).get(episode_id)
             notes = (chapter_notes or {}).get(episode_id)
             has_links = episode_id in review_link_ids
+            summary = (processing_summaries or {}).get(episode_id)
             # feedparser sanitized both at parse time; stored notes are sanitized again because rows are served without re-parsing.
             description = item_body_html(
                 raw_description, slug=slug, episode_id=episode_id, cuts=cuts, notes=notes,
-                replacement_duration=replacement_duration, review_links=has_links)
+                replacement_duration=replacement_duration, review_links=has_links,
+                processing_summary=summary)
             lines.append('<item>')
             lines.append(f'  <title>{self._escape_xml(entry.get("title", ""))}</title>')
             lines.append(f'  <description><![CDATA[{self._escape_cdata(description)}]]></description>')
             content_line = content_encoded_line(
                 self._resolve_item_content(entry, raw_item, raw_description), slug=slug,
                 episode_id=episode_id, cuts=cuts, notes=notes,
-                replacement_duration=replacement_duration, review_links=has_links)
+                replacement_duration=replacement_duration, review_links=has_links,
+                processing_summary=summary)
             if content_line:
                 lines.append(content_line)
             if itunes_summary.strip():
@@ -1422,7 +1478,8 @@ class RSSParser:
                                              chapter_notes=chapter_notes,
                                              applied_cuts=applied_cuts,
                                              replacement_duration=replacement_duration,
-                                             review_links=ep_id in review_link_ids)
+                                             review_links=ep_id in review_link_ids,
+                                             processing_summary=(processing_summaries or {}).get(ep_id))
                 appended_count += 1
 
         lines.append('</channel>')
@@ -1507,7 +1564,7 @@ class RSSParser:
 
     def _append_db_episode_item(self, lines: list, slug: str, ep: dict, storage,
                                 feed_auth_key=None, chapter_notes=None,
-                                review_links=False, applied_cuts=None,
+                                review_links=False, processing_summary=None, applied_cuts=None,
                                 replacement_duration=0.0, podcasting2_flags=None) -> None:
         """Append a single <item> for a processed episode from the database."""
         ep_id = ep['episode_id']
@@ -1518,14 +1575,16 @@ class RSSParser:
         notes = (chapter_notes or {}).get(ep_id)
         description = item_body_html(
             ep.get('description'), slug=slug, episode_id=ep_id, cuts=cuts, notes=notes,
-            replacement_duration=replacement_duration, review_links=review_links)
+            replacement_duration=replacement_duration, review_links=review_links,
+            processing_summary=processing_summary)
         lines.append('<item>')
         lines.append(f'  <title>{self._escape_xml(ep.get("title") or "Unknown")}</title>')
         if description:
             lines.append(f'  <description><![CDATA[{self._escape_cdata(description)}]]></description>')
         content_line = content_encoded_line(
             ep.get('content_encoded'), slug=slug, episode_id=ep_id, cuts=cuts, notes=notes,
-            replacement_duration=replacement_duration, review_links=review_links)
+            replacement_duration=replacement_duration, review_links=review_links,
+            processing_summary=processing_summary)
         if content_line:
             lines.append(content_line)
         if (ep.get('itunes_summary') or '').strip():

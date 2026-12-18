@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
+import { apiPath, fulfillJson, notMocked } from './fixtures/api-mock';
 import { shoot, SHOTS } from './fixtures/shots';
 import { sharedStub, sponsorRow, syncStatus } from './fixtures/stubs';
 import { expectNoHorizontalScroll } from './fixtures/no-scroll';
@@ -56,8 +57,7 @@ interface Mock { sponsorStatus?: string; statsStatus?: string; previews?: unknow
 
 async function mockApi(page: Page, { sponsorStatus = 'ok', statsStatus = 'ok', previews }: Mock = {}) {
   await page.route('**/api/v1/**', async (route: Route) => {
-    const p = new URL(route.request().url()).pathname.replace(/^.*\/api\/v1/, '');
-    let status = 200;
+    const p = apiPath(route);
     let body: unknown;
     if (p === '/sponsors') body = { sponsors: LOCAL };
     else if (p === '/community-patterns/network-sponsors') body = NETWORK(sponsorStatus);
@@ -74,8 +74,8 @@ async function mockApi(page: Page, { sponsorStatus = 'ok', statsStatus = 'ok', p
       body = preview(sent.overrides?.['101']?.sponsor ?? 'Acme', !sent.overrides?.['101']);
     } else if (p === '/feeds') body = { feeds: [] };
     else if (sharedStub(p) !== undefined) body = sharedStub(p);
-    else { status = 503; body = { error: 'not mocked' }; }
-    await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    else return notMocked(route);
+    await fulfillJson(route, 200, body);
   });
 }
 
@@ -95,7 +95,7 @@ async function scrollToList(page: Page) {
 async function openReview(page: Page) {
   await page.goto('patterns');
   await page.getByRole('button', { name: /^Export/ }).locator('visible=true').first().click();
-  const dialog = page.getByRole('dialog', { name: 'Export patterns' });
+  const dialog = page.getByRole('dialog', { name: /^(Export patterns|Share to AdSieve)$/ });
   await dialog.getByRole('radio', { name: /Check readiness/ }).check({ force: true });
   await dialog.getByRole('button', { name: 'Check readiness' }).click();
   await dialog.getByRole('button', { name: 'Submit to AdSieve' }).click();
@@ -192,7 +192,7 @@ test.describe('Stats Network group', () => {
   test('shows one line instead of tiles when the totals are off', async ({ page }) => {
     await mockApi(page, { statsStatus: 'sync_off' });
     await openNetworkStats(page);
-    await expect(page.locator('#stats-adsieve').getByText(/AdSieve sync is off, so the network totals is not available/)).toBeVisible();
+    await expect(page.locator('#stats-adsieve').getByText(/AdSieve sync is off, so the network totals are not available/)).toBeVisible();
     await expect(page.getByText('Ads cut by AdSieve patterns')).toBeVisible();
   });
 });

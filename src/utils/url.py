@@ -62,6 +62,28 @@ BASE_URL_USERINFO_ERROR = (
 )
 
 
+URL_INVALID = 'invalid'
+URL_CREDENTIALS = 'credentials'
+URL_QUERY = 'query'
+URL_NO_HOST = 'no_host'
+
+
+def url_structure_problem(url: str):
+    """(parts, problem): the first structural fault of a URL, or None; parts is None only when it cannot parse."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises ValueError on a bad port
+    except ValueError:
+        return None, URL_INVALID
+    if parts.username is not None or parts.password is not None:
+        return parts, URL_CREDENTIALS
+    if parts.query or parts.fragment or '?' in url or '#' in url:
+        return parts, URL_QUERY
+    if not parts.hostname:
+        return parts, URL_NO_HOST
+    return parts, None
+
+
 def url_has_userinfo(url) -> bool:
     """True when a URL embeds userinfo credentials."""
     if not isinstance(url, str):
@@ -249,6 +271,49 @@ def resolve_and_check(host: str, port: int, *, allow_private: bool,
         check_resolved_ip(sockaddr[0], allow_private=allow_private,
                           host=host, private_hosts=private_hosts)
     return infos
+
+
+_THIS_NETWORK = ipaddress.ip_network('0.0.0.0/8')
+PLAIN_HTTP_NOT_PRIVATE = 'not_private'
+PLAIN_HTTP_UNRESOLVED = 'unresolved'
+
+
+def private_address(addr) -> bool:
+    """A loopback or private address; never multicast, reserved, unspecified, link-local, metadata or 0.0.0.0/8."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:  # ::1 sits inside Python's reserved ::/8, so test it first
+        return True
+    if (addr.is_multicast or addr.is_reserved or addr.is_unspecified or addr.is_link_local
+            or addr in _CLOUD_METADATA_IPS or addr == _IPV6_METADATA_IP
+            or (addr.version == 4 and addr in _THIS_NETWORK)):
+        return False
+    return addr.is_private
+
+
+def plain_http_reason(host: str, port: int = 80, names: str = 'resolve') -> str | None:
+    """None when plain HTTP to ``host`` is acceptable, else PLAIN_HTTP_NOT_PRIVATE or PLAIN_HTTP_UNRESOLVED.
+
+    A host name is resolved (every address must be private) for names='resolve', accepted for 'accept', refused for 'refuse'."""
+    if host == 'localhost':
+        return None
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return None if private_address(literal) else PLAIN_HTTP_NOT_PRIVATE
+    if names == 'accept':
+        return None
+    if names == 'refuse':
+        return PLAIN_HTTP_NOT_PRIVATE
+    try:
+        infos = resolve_and_check(host, port, allow_private=True)
+    except SSRFError:
+        return PLAIN_HTTP_NOT_PRIVATE
+    except OSError:
+        return PLAIN_HTTP_UNRESOLVED
+    return None if all(private_address(ipaddress.ip_address(info[4][0])) for info in infos) else PLAIN_HTTP_NOT_PRIVATE
 
 
 # Same set as str.isspace() or category Cc, checked over every code point

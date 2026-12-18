@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ADSIEVE_BATCH_LIMIT, ADSIEVE_POLL_MS, getCommunityOutbox, invalidateCommunitySync, submitCommunityPatterns,
-  type OutboxItem, type SubmitItem, type SubmitOutcome,
+  type DroppedVariant, type OutboxItem, type SubmitItem, type SubmitOutcome,
 } from '../api/community';
 import {
-  TIER_LABEL,
-  type AdPattern, type BundlePreview, type PatternOverride, type PatternOverrides, type ShareTier, type SubmissionBody,
+  getPattern, TIER_LABEL,
+  type AdPattern, type BundlePreview, type BundlePreviewDedupe, type PatternOverride, type PatternOverrides, type ShareTier, type SubmissionBody,
 } from '../api/patterns';
 import { invalidatePatternLists } from '../api/patternQueries';
 import { getErrorMessage } from '../api/client';
@@ -20,7 +20,7 @@ import { btnBase, btnOutline, btnPrimary } from './buttonStyles';
 import { useAdSieveWriteBlock } from './AdSieveWriteNotice';
 import { useCommunitySyncStatus } from '../hooks/useCommunitySyncStatus';
 import { focusRing, selectBase } from './fieldStyles';
-import { formatDateTime, plural, sentenceCase } from '../utils/format';
+import { formatDateTime, formatPercent, plural, sentenceCase } from '../utils/format';
 import { usePlatformNames } from '../hooks/usePlatformNames';
 import { patternSubjectName, segmentCategoryLabel } from '../utils/segmentCategory';
 
@@ -45,7 +45,51 @@ export const BAND_LABEL = {
   duplicate: 'Already in AdSieve, counts as an upvote',
 } as const;
 
-interface ResultView { label: string; tone: 'success' | 'blue' | 'warning' | 'destructive' | 'secondary'; detail?: string[] }
+const DROPPED_REASON: Record<string, string> = {
+  duplicate: 'It is an exact copy of another variant.',
+  too_short: 'It is too short to match on.',
+  no_words: 'It has no words.',
+  too_few_words: 'It has too few words.',
+  no_overlap: 'It shares no words with the pattern text.',
+};
+
+interface ResultView {
+  label: string; tone: 'success' | 'blue' | 'warning' | 'destructive' | 'secondary'; detail?: string[]; dropped?: DroppedVariant[];
+}
+
+export function droppedVariantText(d: DroppedVariant): string {
+  return `${d.side === 'intro' ? 'Intro' : 'Outro'} variant ${d.index + 1}: ${DROPPED_REASON[d.reason] ?? 'It was not kept.'}`;
+}
+
+// The AdSieve pattern a 75%+ match points at, named from the preview; older queued data has only the id.
+function DedupeMatch({ dedupe, onOpenPattern }: { dedupe: BundlePreviewDedupe; onOpenPattern?: (pattern: AdPattern) => void }) {
+  const { communityId, similarity, matchPatternId, matchSponsor, matchExcerpt } = dedupe;
+  const named = matchPatternId !== undefined;
+  const open = useMutation({ mutationFn: (id: number) => getPattern(id), onSuccess: (row) => onOpenPattern?.(row) });
+  return (
+    <div className="rounded-md border border-border bg-muted/40 p-2.5 space-y-1.5" data-testid="dedupe-match">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 text-xs break-words">
+          <span className="text-muted-foreground">Matches </span>
+          {named ? <span className="font-medium text-foreground">{matchSponsor ?? '(no sponsor)'}</span>
+            : <code className="rounded bg-muted px-1 py-0.5 text-[0.85em] break-all">{communityId}</code>}
+          {similarity != null && <span className="text-muted-foreground">, {formatPercent(similarity)} similar</span>}
+        </p>
+        {named && onOpenPattern && (
+          <button
+            type="button"
+            className={`${btnBase} ${btnOutline} text-xs shrink-0`}
+            disabled={open.isPending}
+            onClick={() => open.mutate(matchPatternId)}
+          >
+            View pattern
+          </button>
+        )}
+      </div>
+      {matchExcerpt && <p className="text-xs text-muted-foreground break-words">&quot;{matchExcerpt}&quot;</p>}
+    </div>
+  );
+}
 
 // What the operator reads for one pattern once it was sent, or is waiting to be.
 export function submissionResultView(outcome: SubmitOutcome | undefined, item: OutboxItem | undefined): ResultView {
@@ -66,12 +110,13 @@ export function submissionResultView(outcome: SubmitOutcome | undefined, item: O
     const reasons = (item.result?.reasons ?? []).map((r) => r.message);
     return { label: 'Rejected', tone: 'destructive', detail: reasons.length ? reasons : [item.lastError ?? 'AdSieve rejected it.'] };
   }
+  const dropped = item.result?.dropped_variants?.length ? item.result.dropped_variants : undefined;
   if (item.result?.rechecked === 'duplicate' || item.result?.result === 'duplicate') {
-    return { label: 'Counted as an upvote', tone: 'blue' };
+    return { label: 'Counted as an upvote', tone: 'blue', dropped };
   }
   return item.result?.result === 'variant'
-    ? { label: 'Variant published', tone: 'success' }
-    : { label: 'Published', tone: 'success' };
+    ? { label: 'Variant published', tone: 'success', dropped }
+    : { label: 'Published', tone: 'success', dropped };
 }
 
 export function SendList({ body }: { body: SubmissionBody }) {
@@ -350,10 +395,10 @@ export function AdSieveReviewStep({
   const queuedCount = done && rateLimited && held ? held.count : 0;
   return (
     <>
-      <div className="px-6 py-3 border-b border-border text-sm space-y-1">
+      <div className="px-4 py-2.5 sm:px-6 border-b border-border text-sm space-y-1">
         <p>
           {done
-            ? (queuedCount > 0 ? `${plural(queuedCount, 'pattern')} waiting in the send queue. ${queuedCount === 1 ? 'It goes' : 'They go'} out after ${formatDateTime(held!.until)}.`
+            ? (queuedCount > 0 ? `${plural(queuedCount, 'pattern')} queued, sending after ${formatDateTime(held!.until)}.`
               : pollStop === 'limit' ? POLL_LIMIT_TEXT
               : pollStop === 'error' ? 'Sent to AdSieve.' : 'Sent to AdSieve. Results appear here as they arrive.')
             : 'Review the pattern fields below. Votes and submissions also carry your instance ID. Confirm each pattern you want to submit.'}
@@ -434,7 +479,8 @@ export function AdSieveReviewStep({
           const info = tierInfo.get(id);
           const pattern = patterns.get(id);
           const variantOf = info?.variantOf;
-          const band = bands.get(id)?.band ?? 'new';
+          const dedupe = bands.get(id);
+          const band = dedupe?.band ?? 'new';
           const result = outcomes ? submissionResultView(outcomes.get(id), byOutbox.get(outcomes.get(id)?.outboxId ?? -1)) : null;
           const allowed = info?.allowed ?? [body.tier];
           return (
@@ -456,6 +502,12 @@ export function AdSieveReviewStep({
                 </p>
               )}
               <p className="text-xs text-muted-foreground">{variantOf ? 'Variant of the original' : BAND_LABEL[band]}</p>
+              {!variantOf && band !== 'new' && dedupe?.communityId && (
+                <>
+                  <DedupeMatch dedupe={dedupe} onOpenPattern={onOpenPattern} />
+                  <p className="text-xs font-medium text-muted-foreground">Your pattern</p>
+                </>
+              )}
               <p className="text-xs whitespace-pre-wrap break-words max-h-32 overflow-y-auto rounded bg-muted/40 p-2" tabIndex={0}>
                 {body.text_template}
               </p>
@@ -465,36 +517,42 @@ export function AdSieveReviewStep({
                   {result.detail.map((d, i) => <li key={i}>{d}</li>)}
                 </ul>
               )}
+              {result?.dropped && (
+                <div className="text-xs space-y-1" data-testid="dropped-variants">
+                  <p className="font-medium">{plural(result.dropped.length, 'variant')} not kept by AdSieve</p>
+                  <ul className="text-muted-foreground list-disc pl-5">
+                    {result.dropped.map((d) => <li key={`${d.side}-${d.index}`}>{droppedVariantText(d)}</li>)}
+                  </ul>
+                </div>
+              )}
               {!done && (
                 <>
                   <ReadinessWarnings warnings={warned.get(id) ?? []}
                     disabled={send.isPending || cleanupPending}
                     onUseSuggestion={variantOf ? undefined : (name) => { setEditing(id); onOverride(id, sponsorOverride(overrides[id], bodies.get(id)!.base, name)); }} />
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="flex items-center gap-2 text-xs">
-                      <span>Share at</span>
-                      {variantOf || allowed.length < 2 ? (
-                        <span className="font-medium">{TIER_LABEL[body.tier]}</span>
-                      ) : (
-                        <select
-                          className={`${selectBase} max-w-[11rem]`}
-                          value={body.tier}
-                          onChange={(e) => onTier(id, e.target.value as ShareTier)}
-                          aria-label={`Share pattern ${id} at`}
-                          disabled={send.isPending || cleanupPending}
-                        >
-                          {allowed.map((t) => <option key={t} value={t}>{TIER_LABEL[t]}</option>)}
-                        </select>
+                  {!variantOf && (
+                    <div className="flex flex-wrap items-center gap-3">
+                      {allowed.length >= 2 && (
+                        <label className="flex items-center gap-2 text-xs">
+                          <span>Share at</span>
+                          <select
+                            className={`${selectBase} max-w-[11rem]`}
+                            value={body.tier}
+                            onChange={(e) => onTier(id, e.target.value as ShareTier)}
+                            aria-label={`Share pattern ${id} at`}
+                            disabled={send.isPending || cleanupPending}
+                          >
+                            {allowed.map((t) => <option key={t} value={t}>{TIER_LABEL[t]}</option>)}
+                          </select>
+                        </label>
                       )}
-                    </label>
-                    {body.tier === 'show' && !variantOf && (
-                      <span className="text-xs text-muted-foreground">Sharing at the show tier names the show to the server.</span>
-                    )}
-                    {!variantOf && (
+                      {body.tier === 'show' && (
+                        <span className="text-xs text-muted-foreground">Sharing at the show tier names the show to the server.</span>
+                      )}
                       <SponsorOverrideToggle open={editing === id} disabled={send.isPending || cleanupPending}
                         onToggle={() => setEditing((prev) => (prev === id ? null : id))} />
-                    )}
-                  </div>
+                    </div>
+                  )}
                   {editing === id && !variantOf && (
                     <SponsorOverrideEditor patternId={id} base={bodies.get(id)!.base} override={overrides[id]}
                       disabled={send.isPending || cleanupPending} onChange={(next) => onOverride(id, next)} />

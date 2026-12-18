@@ -10,6 +10,8 @@ stage or carries side effects.
 
 from dataclasses import dataclass
 
+from config import CUT_EDGE_PAUSE_DROP_DB_DEFAULT
+
 
 @dataclass(frozen=True)
 class EpisodeContext:
@@ -23,3 +25,5 @@ class EpisodeContext:
     podcast_description: str | None = None
     detection_notes: str | None = None
     episode_description: str | None = None
+    precise_cut_edges: bool = False
+    cut_edge_pause_drop_db: float = CUT_EDGE_PAUSE_DROP_DB_DEFAULT

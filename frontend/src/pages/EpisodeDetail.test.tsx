@@ -201,6 +201,39 @@ describe('Description and chapter notes', () => {
   });
 });
 
+describe('Audio removed', () => {
+  const purged: Partial<EpisodeDetailType> = {
+    status: 'discovered', processedAt: null, hasBeenProcessed: true, pendingReviewMarkers: [],
+  };
+
+  it('shows the chip and a readable reason naming the action label', async () => {
+    renderDetail(makeEpisode({ ...purged, audioRemoved: true }));
+    await screen.findByText('Audio removed');
+    expect(screen.getByText(/The processed audio was removed\. It is processed again when a podcast app requests it, or use Reprocess\./)).toBeTruthy();
+  });
+
+  it.each([['queued', false], ['processing', false], ['idle', true], [undefined, true]])(
+    'with jobState %s the chip and line show: %s', async (jobState, shown) => {
+      renderDetail(makeEpisode({ ...purged, audioRemoved: true, jobState } as Partial<EpisodeDetailType>));
+      await screen.findByText(/Discovered|Queued|Processing/i);
+      expect(screen.queryAllByText('Audio removed')).toHaveLength(shown ? 1 : 0);
+      expect(screen.queryAllByRole('note')).toHaveLength(shown ? 1 : 0);
+    });
+
+  it('puts the chip right after the status badge in the first metadata row', async () => {
+    renderDetail(makeEpisode({ ...purged, audioRemoved: true }));
+    const chip = (await screen.findByText('Audio removed')).parentElement as HTMLElement;
+    expect(chip.previousElementSibling?.textContent).toBe('Discovered');
+  });
+
+  it('shows neither when audioRemoved is false or absent', async () => {
+    renderDetail(makeEpisode({ ...purged, audioRemoved: false }));
+    await screen.findByText('Discovered');
+    expect(screen.queryByText('Audio removed')).toBeNull();
+    expect(screen.queryByText(/processed audio was removed/)).toBeNull();
+  });
+});
+
 describe('Held for review section: rendering', () => {
   beforeEach(() => {
     mockSubmitCorrection.mockReset();
@@ -261,7 +294,7 @@ describe('Held for review section: rendering', () => {
     await waitFor(() => {
       expect(screen.getByTestId('held-for-review-section')).toBeDefined();
     });
-    const chip = screen.getByTitle('A standalone catch from the verification pass, held for a second opinion');
+    const chip = screen.getByTitle('Found only by the verification pass, held for a second opinion');
     expect(chip.textContent).toBe('Verification catch');
   });
 
@@ -279,7 +312,7 @@ describe('Held for review section: rendering', () => {
     await waitFor(() => {
       expect(screen.getByTestId('held-for-review-section')).toBeDefined();
     });
-    const chip = screen.getByTitle('Untranscribed audio exceeded the safe adjacency-only extension limit');
+    const chip = screen.getByTitle('Untranscribed audio exceeded the adjacency-only extension limit');
     expect(chip.textContent).toBe('VAD extension limit');
   });
 });
@@ -750,6 +783,11 @@ describe('Pass-through toggle', () => {
     });
   });
 
+  it('shows the Pass-through chip for an episode processed in pass-through without the episode flag', async () => {
+    renderDetail(makeEpisode({ passthroughEnabled: false, processedMode: 'passthrough' }));
+    expect(await screen.findByText('Pass-through')).toBeTruthy();
+  });
+
   it('clears pass-through with enabled=false when already enabled', async () => {
     const user = userEvent.setup();
     renderDetail(makeEpisode({ passthroughEnabled: true }));
@@ -780,6 +818,23 @@ describe('Pass-through toggle', () => {
     const item = screen.getByRole('menuitem', { name: /^Set pass-through/ });
     expect(item).toHaveProperty('disabled', true);
     expect(item.getAttribute('title')).toBe('This feed already runs in pass-through mode');
+  });
+
+  it('notes that a reprocess processes the episode on a pass-through feed', async () => {
+    setupEpisodeMock(makeEpisode({ passthroughEnabled: false }));
+    (getFeed as ReturnType<typeof vi.fn>).mockResolvedValue({
+      slug: 'test-feed', title: 'Feed', artworkUrl: null, processingMode: 'passthrough',
+    });
+    render(<QueryClientProvider client={makeClient()}><EpisodeDetail /></QueryClientProvider>);
+    expect(await screen.findByText("Overrides this feed's pass-through.")).toBeTruthy();
+  });
+
+  it('hides Re-detect for a publisher transcript', async () => {
+    const user = userEvent.setup();
+    setupEpisodeMock(makeEpisode({ transcriptAvailable: false, transcriptSource: 'upstream' }));
+    render(<QueryClientProvider client={makeClient()}><EpisodeDetail /></QueryClientProvider>);
+    await user.click(await screen.findByRole('button', { name: 'Reprocess' }));
+    expect(screen.queryByRole('menuitem', { name: /Re-detect ads/ })).toBeNull();
   });
 
   it('shows the Pass-through chip on the episode header when set', async () => {
@@ -964,7 +1019,7 @@ describe('Differential status and corroboration badges', () => {
     const section = within(screen.getByTestId('held-for-review-section'));
     expect(section.getByText('Transcript diff')).toBeDefined();
     const chip = section.getByTitle(
-      'This span is missing from the upstream transcript, and no other detector confirmed it is an ad.');
+      'Missing from the upstream transcript, and no other detector confirmed it is an ad.');
     expect(chip.textContent).toBe('Upstream transcript omits this span');
   });
 
@@ -1085,7 +1140,7 @@ describe('New hold reasons: tooltip titles', () => {
     }] }));
     await waitFor(() => expect(screen.getByText('Reviewer unavailable')).toBeDefined());
     expect(screen.getByTitle(
-      'The reviewer could not be reached and no independent evidence backs the bounds')).toBeDefined();
+      'Reviewer unreachable, and no independent evidence backs the bounds')).toBeDefined();
     expect(screen.getByText('Review unavailable: LLM call failed')).toBeDefined();
   });
 
@@ -1095,7 +1150,7 @@ describe('New hold reasons: tooltip titles', () => {
     }] }));
     await waitFor(() => expect(screen.getByText('Unverified pattern bounds')).toBeDefined());
     expect(screen.getByTitle(
-      'Text-pattern span whose phrases did not place its bounds, outside the measured ad bounds',
+      'Text-pattern bounds are estimated and lie outside the measured ad bounds',
     )).toBeDefined();
   });
 
@@ -1796,7 +1851,7 @@ describe('Partial detection (degraded pass-1)', () => {
       expect(screen.getByText('Partial detection')).toBeDefined();
     });
     expect(screen.getByText(
-      'The AI detection pass failed during processing. Ads were removed using pattern and cross-fetch evidence only, so some ads may remain.',
+      'AI detection failed. Ads were removed using pattern and cross-fetch evidence only, so some may remain.',
     )).toBeDefined();
   });
 
@@ -1806,7 +1861,7 @@ describe('Partial detection (degraded pass-1)', () => {
       expect(screen.getByText('Test Episode')).toBeDefined();
     });
     expect(screen.queryByText('Partial detection')).toBeNull();
-    expect(screen.queryByText(/AI detection pass failed/)).toBeNull();
+    expect(screen.queryByText(/AI detection failed/)).toBeNull();
   });
 
   it('the Re-detect ads button fires reprocess with mode llm', async () => {
@@ -2010,7 +2065,7 @@ describe('Thinking setting fallback', () => {
     }));
 
     expect(await screen.findByText(
-      'Verified: a second scan of the output audio found 2 more ads and cut them.',
+      'Verified: a second scan found 2 more ads and cut them.',
     )).toBeTruthy();
     expect((await screen.findByRole('status')).textContent).toContain(
       'The requested thinking setting was not accepted for ad detection. This run used provider defaults.',
@@ -2982,7 +3037,7 @@ describe('Submit to SponsorBlock dialog', () => {
     const dialog = await screen.findByRole('dialog');
     expect(await within(dialog).findByText('0:10 - 0:40')).not.toBeNull();
     expect(within(dialog).getByText('fingerprint, text pattern')).not.toBeNull();
-    const boxes = within(dialog).getAllByRole('checkbox') as HTMLInputElement[];
+    const boxes = within(within(dialog).getByRole('list')).getAllByRole('checkbox') as HTMLInputElement[];
     expect(boxes.map((b) => b.checked)).toEqual([false, false, false]);
     expect(boxes[2].disabled).toBe(true);
     expect(within(dialog).getByText('Submitted')).not.toBeNull();
@@ -3017,6 +3072,43 @@ describe('Submit to SponsorBlock dialog', () => {
   });
 });
 
+describe('SponsorBlock voting notice and EpisodeRating copy', () => {
+  const sbMarker = {
+    start: 100, end: 160, confidence: 1, category: 'sponsor' as const, reason: 'SponsorBlock sponsor',
+    detection_stage: 'sponsorblock' as const, source: 'sponsorblock' as const, sb_uuid: 'sb-1', sbOwn: false, sbVote: null,
+  };
+
+  it('hides per-segment vote buttons and renders the section notice when voting is disabled', async () => {
+    renderDetail(makeEpisode({
+      pendingReviewMarkers: [],
+      adMarkers: [sbMarker],
+      sponsorBlock: {
+        state: 'done', attempts: 1, nextCheckAt: null, segmentCount: 1, note: null, lastError: null,
+        voteAllowed: false, voteBlockReason: 'disabled',
+      },
+    }));
+    expect(await screen.findByText(/SponsorBlock voting is off\./)).not.toBeNull();
+    const link = screen.getByRole('link', { name: 'Enable in YouTube settings' });
+    expect(link.getAttribute('href')).toBe('/settings#youtube');
+    expect(screen.queryByRole('button', { name: 'Upvote this segment' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Downvote this segment' })).toBeNull();
+    expect(screen.queryByText(/Also upvotes this episode's SponsorBlock segments/)).toBeNull();
+  });
+
+  it('notes SponsorBlock auto-upvote on EpisodeRating when voting is allowed and votable segments exist', async () => {
+    renderDetail(makeEpisode({
+      pendingReviewMarkers: [],
+      adMarkers: [sbMarker],
+      sponsorBlock: {
+        state: 'done', attempts: 1, nextCheckAt: null, segmentCount: 1, note: null, lastError: null,
+        voteAllowed: true, voteBlockReason: null,
+      },
+    }));
+    expect(await screen.findByText(/Also upvotes this episode's SponsorBlock segments\./)).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Upvote this segment' })).not.toBeNull();
+  });
+});
+
 describe('Reprocess menu wording follows the feed type', () => {
   it('describes the YouTube modes on a YouTube feed', async () => {
     const user = userEvent.setup();
@@ -3032,8 +3124,8 @@ describe('Reprocess menu wording follows the feed type', () => {
     await screen.findByTestId('dismiss-0');
     await user.click(screen.getByRole('button', { name: 'Reprocess' }));
     expect(await screen.findByText('SponsorBlock marks + patterns')).toBeTruthy();
-    expect(screen.getByText('Marks, patterns + pass 1 LLM')).toBeTruthy();
-    expect(screen.getByText('Keep transcript, add pass 1 LLM')).toBeTruthy();
+    expect(screen.getByText('Marks + AI, skip patterns')).toBeTruthy();
+    expect(screen.getByText('Keep transcript, add AI detection')).toBeTruthy();
     expect(screen.queryByText('Use patterns + AI')).toBeNull();
   });
 
@@ -3209,5 +3301,42 @@ describe('EpisodeDetail section tabs and player time-saved pill', () => {
     }));
     await screen.findByText('Test Episode');
     expect(screen.queryByRole('tablist', { name: 'Episode sections' })).toBeNull();
+  });
+});
+
+describe('Zero-ads note without an LLM', () => {
+  const zeroAds = (over: Partial<EpisodeDetailType> = {}) =>
+    makeEpisode({ pendingReviewMarkers: [], adMarkers: [], transcript: 'hello', ...over });
+
+  it('shows when the instance has no LLM and a regular episode found nothing', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ llmProvider: { value: 'none' }, llmEnabled: false } as Settings);
+    renderDetail(zeroAds());
+    const note = await screen.findByTestId('no-llm-zero-ads');
+    expect(note.textContent).toContain('No known pattern matched');
+    expect(within(note).getByRole('link').getAttribute('href')).toContain('#running-without-an-llm');
+  });
+
+  it('is absent when an LLM is configured', async () => {
+    renderDetail(zeroAds());
+    await screen.findByText('No ads detected');
+    expect(screen.queryByTestId('no-llm-zero-ads')).toBeNull();
+  });
+
+  it('is absent on a YouTube feed', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ llmProvider: { value: 'none' }, llmEnabled: false } as Settings);
+    (getEpisode as ReturnType<typeof vi.fn>).mockResolvedValue(zeroAds());
+    (getFeed as ReturnType<typeof vi.fn>).mockResolvedValue({ slug: 'test-feed', title: 'Feed', artworkUrl: null, feedType: 'youtube' });
+    render(<QueryClientProvider client={makeClient()}><EpisodeDetail /></QueryClientProvider>);
+    await screen.findByText('No ads detected');
+    await waitFor(() => expect(getSettings).toHaveBeenCalled());
+    expect(screen.queryByTestId('no-llm-zero-ads')).toBeNull();
+  });
+
+  it('is absent while the episode is processing', async () => {
+    vi.mocked(getSettings).mockResolvedValue({ llmProvider: { value: 'none' }, llmEnabled: false } as Settings);
+    renderDetail(zeroAds({ status: 'processing' }));
+    await screen.findByText('Test Episode');
+    await waitFor(() => expect(getSettings).toHaveBeenCalled());
+    expect(screen.queryByTestId('no-llm-zero-ads')).toBeNull();
   });
 });

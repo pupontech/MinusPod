@@ -2016,7 +2016,7 @@ class TestLocalModelIdleUnloadSetting:
 
     def test_get_returns_default(self, client):
         body = json.loads(client.get('/api/v1/settings').data)
-        assert body['localModelIdleUnloadSeconds']['value'] == 300
+        assert body['localModelIdleUnloadSeconds']['value'] == 1800
 
     def test_bounds_are_accepted(self, client):
         for ok in (10, 3600):
@@ -2039,7 +2039,7 @@ class TestLocalModelIdleUnloadSetting:
         self._put(client, {'localModelIdleUnloadSeconds': 600})
         assert database.Database().reset_setting('local_model_idle_unload_seconds') is True
         body = json.loads(client.get('/api/v1/settings').data)
-        assert body['localModelIdleUnloadSeconds']['value'] == 300
+        assert body['localModelIdleUnloadSeconds']['value'] == 1800
 
 
 class TestLowAdYieldAction:
@@ -2174,8 +2174,48 @@ class TestReviewLinksInNotes:
         database.Database().set_setting('review_links_in_notes', 'false', is_default=True)
 
 
+class TestProcessingSummaryInNotes:
+    def test_round_trips_and_rebuilds_served_feeds(self, client):
+        assert client.get('/api/v1/settings').get_json()['processingSummaryInNotes']['value'] is False
+        with patch('main_app.feeds.rebuild_all_served_feeds') as rebuild:
+            resp = client.put('/api/v1/settings/ad-detection',
+                              data=json.dumps({'processingSummaryInNotes': True}),
+                              content_type='application/json')
+        assert resp.status_code == 200, resp.data
+        rebuild.assert_called_once()
+        assert database.Database().get_setting('processing_summary_in_notes') == 'true'
+        assert client.get('/api/v1/settings').get_json()['processingSummaryInNotes']['value'] is True
+        database.Database().set_setting('processing_summary_in_notes', 'false', is_default=True)
+
+
+    def test_two_toggles_in_one_put_rebuild_once(self, client):
+        with patch('main_app.feeds.rebuild_all_served_feeds') as rebuild:
+            resp = client.put('/api/v1/settings/ad-detection',
+                              data=json.dumps({'processingSummaryInNotes': True, 'chaptersInNotes': True}),
+                              content_type='application/json')
+        assert resp.status_code == 200, resp.data
+        rebuild.assert_called_once()
+        for setting in ('processing_summary_in_notes', 'chapters_in_notes'):
+            database.Database().set_setting(setting, 'false', is_default=True)
+
+
+class TestUsePublisherAssets:
+    def test_round_trips_without_rebuilding_served_feeds(self, client):
+        assert client.get('/api/v1/settings').get_json()['usePublisherAssets']['value'] is False
+        with patch('main_app.feeds.rebuild_all_served_feeds') as rebuild:
+            resp = client.put('/api/v1/settings/ad-detection',
+                              data=json.dumps({'usePublisherAssets': True}),
+                              content_type='application/json')
+        assert resp.status_code == 200, resp.data
+        rebuild.assert_not_called()
+        assert database.Database().get_setting('use_publisher_assets') == 'true'
+        assert client.get('/api/v1/settings').get_json()['usePublisherAssets']['value'] is True
+        database.Database().set_setting('use_publisher_assets', 'false', is_default=True)
+
+
 class TestFeedFlagsRejectNonBooleans:
-    @pytest.mark.parametrize('key', ['onlyExposeProcessedDefault', 'chaptersInNotes', 'reviewLinksInNotes', 'feedItunesBlock'])
+    @pytest.mark.parametrize('key', ['onlyExposeProcessedDefault', 'chaptersInNotes', 'reviewLinksInNotes',
+                                     'processingSummaryInNotes', 'feedItunesBlock', 'usePublisherAssets'])
     def test_string_value_is_rejected(self, client, key):
         resp = client.put('/api/v1/settings/ad-detection',
                           data=json.dumps({key: 'false'}),

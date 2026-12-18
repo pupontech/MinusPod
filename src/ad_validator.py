@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from config import (
+    RECUT_PRESERVED_HOLD_REASONS,
     CUE_MATCH_STAGE, DESCRIPTION_CHAPTER_STAGE,
     MIN_AD_DURATION, SHORT_AD_WARN, LONG_AD_WARN, MAX_AD_DURATION,
     MAX_AD_DURATION_CONFIRMED, LOW_CONFIDENCE,
@@ -21,7 +22,8 @@ from config import (
     HOLD_REASON_UNCORROBORATED_TAIL,
     HOLD_REASON_DIFFERENTIAL_UNCORROBORATED,
     HOLD_REASON_TRANSCRIPT_DIFFERENTIAL,
-    HOLD_REASON_ESTIMATED_PATTERN,
+    HOLD_REASON_ESTIMATED_PATTERN, HOLD_REASON_CONFIRM_AUDIO_CHANGED,
+    CONFIRM_AUDIO_DURATION_TOLERANCE_SECONDS,
     SPLICE_CORROBORATION_WINDOW_SECONDS,
     CORRECTION_MATCH_MIN_COVERAGE,
     is_cue_backed, is_template_cue, AUDIO_CUE_ROLE_NON_AD,
@@ -41,6 +43,7 @@ from utils.markers import (
     clip_merge_spans,
     COVERAGE_GAP_TOLERANCE,
     covering_confirm,
+    user_confirms,
     EDGE_TOLERANCE,
     dai_core_bounds,
     dai_core_spans,
@@ -57,7 +60,10 @@ from utils.markers import (
     measured_member_spans,
     HAS_UNPLACED_PATTERN_MEMBER,
     PATTERN_EDGE_UNPLACED,
+    PATTERN_OPEN_EDGE,
     merge_runs,
+    covered_seconds,
+    NO_AUDIO_CORROBORATION,
     note_fold,
     overlaps_any_span,
     precise_edge,
@@ -68,6 +74,7 @@ from utils.markers import (
     reviewer_reject_stands,
     SILENT_ABSORBED_SPANS,
     learning_bounds,
+    stored_hold_reason,
     subtract_spans,
     union_cover,
 )
@@ -154,6 +161,37 @@ def user_trimmed_keep_ranges(corrections: list[dict]) -> list[dict]:
     return [{'start': lo, 'end': hi} for lo, hi in merge_runs(protected)]
 
 
+def hold_flag(reason: str) -> str:
+    return f"INFO: Held for review ({reason})"
+
+
+def _apply_hold(ad: dict, reason: str) -> str:
+    """Set held_for_review state on the ad and return its hold flag text."""
+    ad['held_for_review'] = True
+    ad['hold_reason'] = reason
+    ensure_hold_id(ad)
+    return hold_flag(reason)
+
+
+def hold_marker(ad: dict, reason: str) -> None:
+    """Hold a marker for review with its flag and REVIEW decision."""
+    validation = ad.setdefault('validation', {})
+    validation.setdefault('flags', []).append(_apply_hold(ad, reason))
+    validation['decision'] = Decision.REVIEW.value
+
+
+def _audio_changed_hold(start: float, end: float) -> dict:
+    """A held marker for confirmed audio saved against an earlier download."""
+    flags: list[str] = []
+    marker = {'start': start, 'end': end, 'detection_stage': 'manual', 'confidence': 1.0,
+              'reason': 'User-confirmed ad from an earlier download; audio has changed',
+              'was_cut': False, '_skip_pattern_learning': True,
+              'validation': {'decision': Decision.REVIEW.value, 'adjusted_confidence': 1.0,
+                             'flags': flags}}
+    flags.append(_apply_hold(marker, HOLD_REASON_CONFIRM_AUDIO_CHANGED))
+    return marker
+
+
 def restore_uncovered_confirmed_spans(ads_to_remove, all_ads, confirmed, false_positives,
                                       trim_ranges, episode_duration,
                                       exclude_start_seconds=0.0):
@@ -164,9 +202,10 @@ def restore_uncovered_confirmed_spans(ads_to_remove, all_ads, confirmed, false_p
                 + [(m['start'], m['end']) for m in all_ads
                    if is_keep_like(m.get('action_applied'))])
     restored = []
-    for corr in confirmed or []:
-        # Restoring is a user-authority action; pass-2 auto-approvals do not qualify.
-        if corr.get('correction_type') != 'confirm' or corr.get('auto_filed'):
+    marker_count = len(all_ads)
+    # Restoring is a user-authority action; pass-2 auto-approvals do not qualify.
+    for corr in user_confirms(confirmed):
+        if corr.get('correction_type') != 'confirm':
             continue
         span = corr.get('confirmed_span') or corr
         span_start = max(0.0, span['start'])
@@ -177,10 +216,19 @@ def restore_uncovered_confirmed_spans(ads_to_remove, all_ads, confirmed, false_p
         if any(overlap_ratio(start, end, span_start, span_end) >= CORRECTION_MATCH_MIN_COVERAGE
                for start, end in fp_spans):
             continue
+        saved_duration = finite_number(corr.get('audio_duration'))
+        audio_changed = (saved_duration is not None and saved_duration > 0 and episode_duration > 0
+                         and abs(saved_duration - episode_duration) > CONFIRM_AUDIO_DURATION_TOLERANCE_SECONDS)
         for lo, hi in subtract_spans([(span_start, span_end)], claimed + barriers):
             # The per-feed opening exclusion clips a saved confirm.
             lo = max(lo, exclude_start_seconds)
             if hi - lo < MERGE_GAP_SECONDS:
+                continue
+            if audio_changed:
+                if find_marker_in_list(all_ads, lo, hi) is None:
+                    all_ads.append(_audio_changed_hold(lo, hi))
+                    logger.info(f"Held confirmed span {lo:.1f}s-{hi:.1f}s: saved against a "
+                                f"{saved_duration:.1f}s download, audio is now {episode_duration:.1f}s")
                 continue
             validation = {
                 'decision': Decision.ACCEPT.value, 'adjusted_confidence': 1.0,
@@ -227,9 +275,10 @@ def restore_uncovered_confirmed_spans(ads_to_remove, all_ads, confirmed, false_p
                 all_ads[:] = [m for m in all_ads if id(m) not in dropped] + carved
             logger.info(
                 f"Restored confirmed span {lo:.1f}s-{hi:.1f}s (no surviving candidate)")
+    if len(all_ads) != marker_count or restored:
+        all_ads.sort(key=lambda ad: ad['start'])
     if not restored:
         return ads_to_remove
-    all_ads.sort(key=lambda ad: ad['start'])
     return sorted(ads_to_remove + restored, key=lambda ad: ad['start'])
 
 
@@ -245,6 +294,7 @@ def _adopt_later_marker_end(target: dict, source: dict) -> None:
         return
     invalidate_tail_provenance(target, source['end'])
     inherit_edge(target, source, 'end')
+    target.pop('vad_gap_original_end', None)
     invalidate_quote_alignment(target)
     invalidate_word_timed_edges(target)
     if source.get('end_extended_by_content'):
@@ -253,6 +303,10 @@ def _adopt_later_marker_end(target: dict, source: dict) -> None:
         snap = source['tail_splice_snap']
         target['tail_splice_snap'] = dict(snap) if isinstance(snap, dict) else snap
     drop_stale_reviewer_locks(target)
+
+
+# Ends the INFO flag on a too-short one-edge pattern match; the reviewer drops it once the edge is placed.
+ONE_EDGE_SHORT_TAIL = ', one edge unplaced'
 
 
 class Decision(Enum):
@@ -270,12 +324,6 @@ class ValidationResult:
     rejected: int = 0
     warnings: list[str] = field(default_factory=list)
     corrections: list[str] = field(default_factory=list)
-
-
-def _covered_seconds(spans, lo: float, hi: float) -> float:
-    """Seconds of [lo, hi] the union of (start, end) spans covers."""
-    return sum(b - a for a, b in merge_runs(
-        (max(a, lo), min(b, hi)) for a, b in spans if min(b, hi) > max(a, lo)))
 
 
 def _clip_reviewer_proposal(piece: dict) -> None:
@@ -908,6 +956,9 @@ class AdValidator:
             seen_start = min(confirmed['start'], span['start'])
             seen_end = max(confirmed['end'], span['end'])
             reason = ad.get('hold_reason') or confirmed.get('hold_reason')
+            if confirmed.get('auto_filed') and stored_hold_reason(ad) in RECUT_PRESERVED_HOLD_REASONS:
+                # Validation cannot re-derive this hold, so a wider hold than the confirm was filed for stays held.
+                seen_start, seen_end = min(seen_start, ad['start']), max(seen_end, ad['end'])
             if confirmed.get('auto_filed') and reason:
                 residue_ads.extend(self._held_remainders(
                     ad, span, seen_start, seen_end, reason))
@@ -1205,6 +1256,8 @@ class AdValidator:
             # A stinger is short by nature; only a sliver is an error.
             if duration < CUE_MATCH_MIN_DURATION:
                 flags.append(f"ERROR: Very short ({duration:.1f}s)")
+        elif self._short_open_edge(ad, duration):
+            flags.append(f"INFO: Very short ({duration:.1f}s){ONE_EDGE_SHORT_TAIL}")
         elif duration < floor_for(ad, MIN_AD_DURATION):
             flags.append(f"ERROR: Very short ({duration:.1f}s)")
         elif duration < SHORT_AD_WARN:
@@ -1277,7 +1330,7 @@ class AdValidator:
             'sponsor_confirmed': confirmation_source in self.SPAN_CONFIRMATION_SOURCES,
         }
         if long_llm:
-            ad['validation']['audio_corroboration'] = corroboration or 'none'
+            ad['validation']['audio_corroboration'] = corroboration or NO_AUDIO_CORROBORATION
 
         return ad
 
@@ -1422,6 +1475,21 @@ class AdValidator:
             return 0.0
         return identical_coverage(payload, ad['start'], ad['end'])
 
+    @staticmethod
+    def _splice_edges(ad: dict) -> list:
+        """Edges to judge for splice evidence; a stored pre-extension edge counts only while inside the live span."""
+        live_start, live_end = ad.get('start'), ad.get('end')
+        if not isinstance(live_start, (int, float)) or not isinstance(live_end, (int, float)):
+            return [live_start, live_end]
+        orig_start = ad.get('vad_gap_original_start')
+        orig_end = ad.get('vad_gap_original_end')
+        start, end = live_start, live_end
+        if isinstance(orig_start, (int, float)) and live_start <= orig_start <= live_end:
+            start = orig_start
+        if isinstance(orig_end, (int, float)) and live_start <= orig_end <= live_end:
+            end = orig_end
+        return [start, end]
+
     def _audio_corroboration_source(self, ad: dict) -> str | None:
         """Return the strongest stored-audio evidence source near the ad's boundaries, or None.
 
@@ -1472,7 +1540,8 @@ class AdValidator:
                 continue
             end_time = event.get('end_time')
             end_time = end_time if end_time is not None else time
-            for edge in (ad.get('start'), ad.get('end')):
+            # An edge the VAD adjacency rule moved is judged at its pre-extension position.
+            for edge in self._splice_edges(ad):
                 if edge is None:
                     continue
                 if (time - SPLICE_CORROBORATION_WINDOW_SECONDS <= edge
@@ -1561,6 +1630,13 @@ class AdValidator:
         if (ad.get('detection_stage') == 'vad_gap'
                 and ad.get('vad_gap_requires_review')):
             self._mark_held(ad, flags, HOLD_REASON_LARGE_VAD_GAP)
+            return Decision.REVIEW
+
+        # A one-edge phrase match is not a complete ad: held for the reviewer's open edge, else rejected.
+        if decision != Decision.REJECT and self._short_open_edge(ad, duration):
+            if round(confidence, 3) < self.min_cut_confidence:
+                return Decision.REJECT
+            self._mark_held(ad, flags, HOLD_REASON_ESTIMATED_PATTERN)
             return Decision.REVIEW
 
         if (decision != Decision.REJECT
@@ -1715,7 +1791,7 @@ class AdValidator:
     def _evidence_gate_exempt(self, ad: dict) -> bool:
         """Measured evidence that stands in for ad language: DAI core, a measured member, a differential, a transcript gap."""
         start, end = ad['start'], ad['end']
-        covered = _covered_seconds(dai_core_spans(ad), start, end)
+        covered = covered_seconds(dai_core_spans(ad), start, end)
         if end > start and covered / (end - start) >= EVIDENCE_GATE_DAI_CORE_MIN_COVERAGE:
             return True
         if measured_evidence(ad) or ad.get('transcript_corroborated'):
@@ -1723,6 +1799,12 @@ class AdValidator:
         return bool(differential_region_overlapping(
             (self._audio_analysis or {}).get('dai_differential'), start, end,
             self.differential_corr_max))
+
+    @staticmethod
+    def _short_open_edge(ad: dict, duration: float) -> bool:
+        """A text-pattern span that is only one matched line and under the minimum ad length."""
+        return (ad.get('detection_stage') == 'text_pattern' and bool(ad.get(PATTERN_OPEN_EDGE))
+                and duration < floor_for(ad, MIN_AD_DURATION))
 
     @classmethod
     def _estimated_pattern_needs_hold(cls, ad: dict) -> bool:
@@ -2027,7 +2109,7 @@ class AdValidator:
         spans = [(a, b) for a, b in ((finite_number(span.get('start')), finite_number(span.get('end')))
                                      for span in analysis.get('silence_spans') or [])
                  if a is not None and b is not None]
-        return hi > lo and _covered_seconds(spans, lo, hi) >= SILENT_REMAINDER_MIN_COVERAGE * (hi - lo)
+        return hi > lo and covered_seconds(spans, lo, hi) >= SILENT_REMAINDER_MIN_COVERAGE * (hi - lo)
 
     def _accept_confident_over_length(self, ad: dict, duration: float) -> bool:
         """With holds off, an LLM ad above 0.95 raw confidence and within the confirmed cap is cut, not held."""
@@ -2039,10 +2121,7 @@ class AdValidator:
 
     def _mark_held(self, ad: dict, flags: list[str], reason: str) -> None:
         """Set held_for_review state on the ad dict and append a flag entry."""
-        ad['held_for_review'] = True
-        ad['hold_reason'] = reason
-        ensure_hold_id(ad)
-        flags.append(f"INFO: Held for review ({reason})")
+        flags.append(_apply_hold(ad, reason))
         # Split remainders keep the same hold_reason; tag the log line only.
         log_reason = reason
         if ad.get('_estimated_remainder'):

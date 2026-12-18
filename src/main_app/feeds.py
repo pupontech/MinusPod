@@ -3,6 +3,7 @@ import copy
 import logging
 import random
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -13,8 +14,11 @@ from config import (
     FEED_REFRESH_OUTAGE_MIN_FEEDS,
     FEED_REFRESH_OUTAGE_RETRY_BASE_SECONDS,
     FEED_REFRESH_OUTAGE_RETRY_JITTER_SECONDS,
+    PROCESSING_MODE_PASSTHROUGH,
     episode_matches_feed_filters,
     resolve_adaptive_refresh,
+    resolve_feed_processing_mode,
+    resolve_processing_summary_in_notes,
     resolve_review_links_in_notes,
 )
 
@@ -335,17 +339,14 @@ def _refresh_youtube_feed(slug, podcast, force, record_failure) -> RefreshOutcom
         if inserted > 0:
             refresh_logger.info(f"[{slug}] Discovered {inserted} new video(s)")
         scheduled = 0
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=db.get_auto_process_max_age_hours(podcast))
         if db.is_auto_process_enabled_for_podcast(slug, podcast=podcast):
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=db.get_auto_process_max_age_hours(podcast))
+            candidates = []
             for ep in episodes:
-                if ep_statuses.get(ep['id']) not in (None, 'discovered'):
-                    continue
                 published = parse_iso_utc(ep.get('published'))
-                if not published or published < cutoff:
-                    continue
-                if episode_matches_feed_filters(ep, podcast):
-                    refresh_logger.info(f"[{slug}] Skipping video matched by feed filters: {ep.get('title')}")
-                    continue
+                if ep_statuses.get(ep['id']) in (None, 'discovered') and published:
+                    candidates.append((ep, published, published))
+            for ep, published in _select_for_queue(slug, podcast, cutoff, candidates, 'video'):
                 if yt_watch.schedule_new_episode(db, slug, ep['id'], resolved, published, podcast):
                     scheduled += 1
         if scheduled:
@@ -388,6 +389,131 @@ def _refresh_source_guid(slug, prev, feed_url, meta, channel_elem):
         refresh_logger.info(f"[{slug}] Source guid changed: {detail}")
 
 
+def _select_for_queue(slug, podcast, cutoff, items, label):
+    """Pick the (item, extra) pairs to queue from (item, published, extra) candidates and clear the backfill marker.
+
+    Call only when auto-process is on for the feed, so the marker outlasts refreshes that queue nothing.
+    A feed still marked backfill_pending also takes its newest feed_add_backfill_count items of any age."""
+    pending = bool(podcast.get('backfill_pending'))
+    count = db.get_feed_add_backfill_count() if pending else 0
+    eligible = []
+    for item, published, extra in items:
+        if published < cutoff and not count:
+            continue
+        if episode_matches_feed_filters(item, podcast):
+            if published >= cutoff:
+                refresh_logger.info(f"[{slug}] Skipping {label} matched by feed filters: {item.get('title')}")
+            continue
+        eligible.append((item, published, extra))
+    if count:
+        newest = {id(entry) for entry in sorted(eligible, key=lambda entry: entry[1], reverse=True)[:count]}
+        eligible = [entry for entry in eligible if entry[1] >= cutoff or id(entry) in newest]
+    if pending:
+        db.update_podcast(slug, backfill_pending=0)
+    return [(item, extra) for item, _, extra in eligible]
+
+
+def _discover_and_queue(slug, podcast, feed_content, parsed_feed, channel_elem):
+    """Upsert the feed's episodes as 'discovered' and auto-queue the new recent ones.
+
+    Returns (inserted, queued_count). Never prunes: absent episodes are left alone.
+    """
+    # Pass parsed_feed so extract_episodes does not re-parse the same XML.
+    all_episodes = rss_parser.extract_episodes(
+        feed_content, parsed_feed=parsed_feed, source=slug, channel=channel_elem)
+    discovery = db.bulk_upsert_discovered_episodes(
+        slug, all_episodes, return_state=True)
+    if isinstance(discovery, tuple):
+        inserted, ep_statuses, title_date_map = discovery
+    else:
+        inserted = discovery
+        ep_statuses, title_date_map = db.get_episode_statuses_for_podcast(slug)
+    if inserted > 0:
+        refresh_logger.info(f"[{slug}] Discovered {inserted} new episode(s)")
+
+    # Queue new episodes for auto-processing if enabled
+    # Only queue episodes published inside the auto-process window to avoid processing the whole backlog
+    queued_count = 0
+    auto_process = db.is_auto_process_enabled_for_podcast(slug, podcast=podcast)
+    if auto_process:
+        cutoff_time = datetime.now(timezone.utc) - timedelta(
+            hours=db.get_auto_process_max_age_hours(podcast))
+        # Read once per refresh, not per episode.
+        fresh_boost_enabled = db.get_setting_bool('process_new_episodes_first', True)
+
+        candidates = []
+        for ep in all_episodes:
+            # Check if episode already exists in database with a non-discovered status
+            existing_status = ep_statuses.get(ep['id'])
+            if existing_status is None or existing_status == 'discovered':
+                # Also check by title+pubDate to catch ID changes (Megaphone feeds, etc.)
+                # This prevents duplicate processing when RSS GUID changes
+                iso_published = normalize_published_at(ep.get('published', '')) or None
+
+                if iso_published and ep.get('title'):
+                    existing_id = title_date_map.get((ep.get('title'), iso_published))
+                    if existing_id and existing_id != ep['id']:
+                        refresh_logger.debug(
+                            f"[{slug}] Episode kept under stored ID {existing_id} "
+                            f"(feed now lists {ep['id']}), not auto-queued, "
+                            f"title: {ep.get('title')}"
+                        )
+                        continue  # Skip - episode already exists with different ID
+
+                # Parse publish date to check if recent
+                pub_date = None
+                if iso_published:
+                    try:
+                        pub_date = datetime.fromisoformat(iso_published.replace('Z', '+00:00'))
+                    except (ValueError, TypeError):
+                        # If we can't parse the date, skip this episode for auto-process
+                        refresh_logger.debug(f"[{slug}] Could not parse date for episode: {ep.get('title')}")
+                if pub_date is not None:
+                    candidates.append((ep, pub_date, iso_published))
+
+        feed_priority = podcast.get('queue_priority') if podcast else None
+        queue_candidates = [{
+            'episode_id': ep['id'], 'original_url': ep['url'],
+            'title': ep.get('title'), 'published_at': iso_published,
+            'description': ep.get('description'),
+            'priority': compute_queue_priority(
+                feed_priority, iso_published, manual=False, apply_fresh_boost=fresh_boost_enabled),
+        } for ep, iso_published in _select_for_queue(slug, podcast, cutoff_time, candidates, 'episode')]
+
+        queued_ids = db.queue_episodes_for_processing(
+            slug, queue_candidates, podcast=podcast)
+        queued_count = len(queued_ids)
+
+        if queued_count > 0:
+            refresh_logger.info(f"[{slug}] Queued {queued_count} new episode(s) for auto-processing")
+    elif inserted > 0 and db.is_feed_dormant(podcast):
+        refresh_logger.info(
+            f"[{slug}] Feed dormant (no recent feed requests); "
+            f"new episodes wait for a client to fetch the feed")
+    return inserted, queued_count
+
+
+def _discover_partial(slug, podcast, refetch_body, first_body):
+    """Discovery only from a cut-off body's complete leading items; (0, 0) when none or on failure."""
+    # Not a refresh: the served feed is rebuilt from the whole document, so metadata, the
+    # served RSS and the stored validators stay untouched. A failure here must not hide
+    # the parse failure already recorded.
+    try:
+        partial = ((refetch_body and rss_parser.parse_truncated_feed(refetch_body, source=slug))
+                   or rss_parser.parse_truncated_feed(first_body, source=slug))
+        if not partial:
+            return 0, 0
+        feed, document = partial
+        inserted, queued = _discover_and_queue(
+            slug, podcast, document, feed, rss_parser.find_channel_element(document))
+        refresh_logger.info(
+            f"[{slug}] Truncated feed: {len(feed.entries)} complete item(s) used for discovery")
+        return inserted, queued
+    except Exception:
+        refresh_logger.exception(f"[{slug}] Discovery from truncated feed failed")
+        return 0, 0
+
+
 def refresh_rss_feed(slug: str, feed_url: str, force: bool = False,
                       record_failure: bool = True, meta: dict | None = None,
                       manual: bool = False):
@@ -418,6 +544,24 @@ def refresh_rss_feed(slug: str, feed_url: str, force: bool = False,
     return outcome
 
 
+def on_feed_mode_changed(slug, before_row, after_row):
+    """Re-render what a feed's processing mode shows. Returns the refresh outcome, None when nothing changed.
+
+    Only a pass-through flip reaches served output (cover badge); the etag is cleared first so a failed refresh cannot 304.
+    """
+    def passthrough(row):
+        return resolve_feed_processing_mode(row) == PROCESSING_MODE_PASSTHROUGH
+    if passthrough(before_row) == passthrough(after_row):
+        return None
+    db.update_podcast_etag(slug, None, None)
+    outcome = refresh_rss_feed(slug, (after_row or {}).get('source_url'), force=True)
+    try:
+        recents_feed.rebuild_recents_feed()
+    except Exception as e:
+        refresh_logger.warning(f"[{slug}] Recents rebuild after mode change failed: {e}")
+    return outcome
+
+
 def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: bool, meta: dict,
                       manual: bool = False):
     podcast = db.get_podcast_row(slug)
@@ -440,6 +584,7 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
     # every tick while it keeps failing (last_checked_at is success-only).
     db.update_podcast(slug, last_refresh_attempt_at=utc_now_iso())
 
+    lock_stack = ExitStack()
     try:
         # Get podcast name and etag for conditional fetch
         podcast = db.get_podcast_row(slug)
@@ -464,6 +609,8 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
         if backoff > 0 and not existing_etag and not existing_last_modified:
             return _parse_backoff_skip(slug, backoff)
 
+        # Held until the served RSS is saved, so the fetched body is never staler than a concurrent render.
+        lock_stack.enter_context(storage.rss_build_lock(slug))
         feed_content, new_etag, new_last_modified = rss_parser.fetch_feed_conditional(
             feed_url,
             etag=existing_etag,
@@ -532,6 +679,7 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
         # entries that also tripped the parser (bozo) is an origin failure (error
         # page served as RSS), not a success that would reset the failure counter
         # mid-outage. A clean parse of an empty placeholder feed is a success.
+        first_body = feed_content
         parsed_feed = rss_parser.parse_feed(feed_content, source=slug)
         if parsed_feed is None:
             # One immediate refetch usually clears a body cut in transfer before falling back to backoff.
@@ -551,9 +699,11 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
                 backoff = _record_parse_failure(slug, podcast=podcast)
                 parse_error += f'; holding forced full fetches after a 304 for {backoff / 60:.0f} min'
                 _record_refresh_failure(slug, parse_error, podcast=podcast)
+            inserted, queued_count = (0, 0) if parsed_feed else _discover_partial(
+                slug, podcast, feed_content, first_body)
             status_service.complete_feed_refresh(slug, 0)
             _refresh_coalesce.invalidate(slug)
-            return RefreshOutcome(False, 'parse_failed', error=parse_error)
+            return RefreshOutcome(False, 'parse_failed', inserted, queued_count, error=parse_error)
         # The body parsed, which is the only event that ends the backoff.
         try:
             db.clear_parse_failure_state(slug)
@@ -655,86 +805,8 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
                                          force=artwork_source_changed,
                                          bypass_backoff=False)
 
-        # Discover all episodes from the feed (upsert as 'discovered').
-        # Pass parsed_feed so extract_episodes does not re-parse the same
-        # XML we already parsed above.
-        all_episodes = rss_parser.extract_episodes(
-            feed_content, parsed_feed=parsed_feed, source=slug, channel=channel_elem)
-        discovery = db.bulk_upsert_discovered_episodes(
-            slug, all_episodes, return_state=True)
-        if isinstance(discovery, tuple):
-            inserted, ep_statuses, title_date_map = discovery
-        else:
-            inserted = discovery
-            ep_statuses, title_date_map = db.get_episode_statuses_for_podcast(slug)
-        if inserted > 0:
-            refresh_logger.info(f"[{slug}] Discovered {inserted} new episode(s)")
-
-        # Queue new episodes for auto-processing if enabled
-        # Only queue episodes published inside the auto-process window to avoid processing the whole backlog
-        queued_count = 0
-        if db.is_auto_process_enabled_for_podcast(slug, podcast=podcast):
-            cutoff_time = datetime.now(timezone.utc) - timedelta(
-                hours=db.get_auto_process_max_age_hours(podcast))
-            # Read once per refresh, not per episode.
-            fresh_boost_enabled = db.get_setting_bool('process_new_episodes_first', True)
-
-            queue_candidates = []
-            for ep in all_episodes:
-                # Check if episode already exists in database with a non-discovered status
-                existing_status = ep_statuses.get(ep['id'])
-                if existing_status is None or existing_status == 'discovered':
-                    # Also check by title+pubDate to catch ID changes (Megaphone feeds, etc.)
-                    # This prevents duplicate processing when RSS GUID changes
-                    iso_published = normalize_published_at(ep.get('published', '')) or None
-
-                    if iso_published and ep.get('title'):
-                        existing_id = title_date_map.get((ep.get('title'), iso_published))
-                        if existing_id and existing_id != ep['id']:
-                            refresh_logger.debug(
-                                f"[{slug}] Episode kept under stored ID {existing_id} "
-                                f"(feed now lists {ep['id']}), not auto-queued, "
-                                f"title: {ep.get('title')}"
-                            )
-                            continue  # Skip - episode already exists with different ID
-
-                    # Parse publish date to check if recent
-                    is_recent = False
-                    if iso_published:
-                        try:
-                            pub_date = datetime.fromisoformat(iso_published.replace('Z', '+00:00'))
-                            is_recent = pub_date >= cutoff_time
-                        except (ValueError, TypeError):
-                            # If we can't parse the date, skip this episode for auto-process
-                            refresh_logger.debug(f"[{slug}] Could not parse date for episode: {ep.get('title')}")
-                            is_recent = False
-
-                    if is_recent:
-                        if episode_matches_feed_filters(ep, podcast):
-                            refresh_logger.info(f"[{slug}] Skipping episode matched by feed filters: {ep.get('title')}")
-                            continue
-                        # New recent episode - queue for processing
-                        # iso_published already calculated above for deduplication check
-                        feed_priority = podcast.get('queue_priority') if podcast else None
-                        priority = compute_queue_priority(
-                            feed_priority, iso_published, manual=False,
-                            apply_fresh_boost=fresh_boost_enabled)
-                        queue_candidates.append({
-                            'episode_id': ep['id'], 'original_url': ep['url'],
-                            'title': ep.get('title'), 'published_at': iso_published,
-                            'description': ep.get('description'), 'priority': priority,
-                        })
-
-            queued_ids = db.queue_episodes_for_processing(
-                slug, queue_candidates, podcast=podcast)
-            queued_count = len(queued_ids)
-
-            if queued_count > 0:
-                refresh_logger.info(f"[{slug}] Queued {queued_count} new episode(s) for auto-processing")
-        elif inserted > 0 and db.is_feed_dormant(podcast):
-            refresh_logger.info(
-                f"[{slug}] Feed dormant (no recent feed requests); "
-                f"new episodes wait for a client to fetch the feed")
+        inserted, queued_count = _discover_and_queue(
+            slug, podcast, feed_content, parsed_feed, channel_elem)
 
         # Rebuild and persist the served RSS for the current feed/output settings.
         _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast)
@@ -758,6 +830,8 @@ def _refresh_rss_feed(slug: str, feed_url: str, force: bool, record_failure: boo
         status_service.remove_feed_refresh(slug)
         _refresh_coalesce.invalidate(slug)
         return RefreshOutcome(False, 'internal_error', error='Internal refresh error')
+    finally:
+        lock_stack.close()
 
 
 def refresh_all_feeds(force: bool = False):
@@ -934,6 +1008,14 @@ def _without_episodes(parsed_feed, episode_ids):
 
 
 def _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
+    """Render and persist a feed's served RSS. The caller holds storage.rss_build_lock(slug), which is not re-entrant."""
+    _render_and_save_served_rss(slug, feed_content, parsed_feed, podcast)
+    db.update_podcast(slug, last_checked_at=utc_now_iso())
+    # A re-render means the upstream feed moved, so lookups pinned from the old copy are suspect.
+    invalidate_episode_lookup_cache(slug)
+
+
+def _render_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
     """Run modify_feed for the current feed/output settings and persist the served RSS.
 
     Both feed_cap and processed_only resolve per-feed override -> global default
@@ -966,9 +1048,11 @@ def _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
     # None while feed auth is disabled, so serving reverts to keyless URLs
     # even though the stored key is retained for re-enable.
     feed_auth_key = active_feed_key(db)
-    chapters, applied_cuts, podcasting2_flags = db.get_feed_render_details(podcast['id'])
-    chapter_notes = chapter_notes_for(db, podcast, chapters)
+    details = db.get_feed_render_details(podcast['id'])
+    chapter_notes = chapter_notes_for(db, podcast, details.chapters)
     itunes_block = feed_itunes_block_enabled(db)
+    processing_summaries = ({eid: v for eid, v in details.processing_summaries.items() if eid not in awaiting_ids}
+                     if resolve_processing_summary_in_notes(db, podcast) else None)
     # Hide applies both title and duration exclusions to served RSS.
     hide_filters = podcast if podcast.get('title_skip_action') == 'hide' else {}
     modified_rss = rss_parser.modify_feed(feed_content, slug, storage=storage,
@@ -984,15 +1068,13 @@ def _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
                                           own_episode_guids=(podcast or {}).get('own_episode_guids'),
                                           hide_filters=hide_filters,
                                           chapter_notes=chapter_notes,
-                                          applied_cuts=applied_cuts,
+                                          applied_cuts=details.applied_cuts,
                                           review_link_ids=review_link_ids,
+                                          processing_summaries=processing_summaries,
                                           itunes_block=itunes_block,
-                                          podcasting2_flags=podcasting2_flags)
+                                          podcasting2_flags=details.flags,
+                                          podcast_row=podcast)
     storage.save_rss(slug, modified_rss)
-    db.update_podcast(slug, last_checked_at=utc_now_iso())
-    # A re-render means the upstream feed moved, so any episode lookups
-    # pinned from the old copy (URL, title, artwork) are now suspect.
-    invalidate_episode_lookup_cache(slug)
 
 
 def rebuild_served_rss(slug, podcast=None):
@@ -1011,11 +1093,13 @@ def rebuild_served_rss(slug, podcast=None):
     if not podcast or not podcast.get('source_url'):
         return False
     try:
-        feed_content = rss_parser.fetch_feed(podcast['source_url'], podcast=podcast)
-        if not feed_content:
-            return False
-        parsed_feed = rss_parser.parse_feed(feed_content, source=slug)
-        _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast)
+        # Fetch under the lock so a slower, staler fetch cannot save over a newer render.
+        with storage.rss_build_lock(slug):
+            feed_content = rss_parser.fetch_feed(podcast['source_url'], podcast=podcast)
+            if not feed_content:
+                return False
+            parsed_feed = rss_parser.parse_feed(feed_content, source=slug)
+            _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast)
         return True
     except Exception as e:
         refresh_logger.warning(f"[{slug}] served RSS rebuild failed: {redact_exc_urls(e)}")

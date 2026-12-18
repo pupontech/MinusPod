@@ -36,6 +36,10 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     -- Review links in served descriptions: NULL = global setting,
     -- 'on'/'off' = per-feed override
     review_links_in_notes TEXT,
+    use_publisher_assets TEXT,
+    -- Processing summary in served descriptions: NULL = global setting,
+    -- 'on'/'off' = per-feed override
+    processing_summary_in_notes TEXT,
     -- Ad chapters: NULL = global setting, 'on'/'off' = per-feed override;
     -- the categories override is a JSON category -> bool map layered over global
     ad_chapters_enabled_override TEXT,
@@ -58,6 +62,8 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     last_refresh_error TEXT,
     last_refresh_error_at TEXT,
     last_refresh_failure_at TEXT,
+    -- 1 until the first successful discovery after the feed was added (feed_add_backfill_count).
+    backfill_pending INTEGER NOT NULL DEFAULT 0,
     -- Adaptive refresh schedule; hints come from Cache-Control, Retry-After, podcast:updateFrequency, sy:*.
     next_refresh_at TEXT,
     refresh_interval_seconds INTEGER,
@@ -86,6 +92,8 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     network_id_override TEXT,
     audio_analysis_override TEXT,
     auto_process_override TEXT,
+    -- 1 keeps the feed out of Audiobookshelf sync.
+    abs_sync_excluded INTEGER NOT NULL DEFAULT 0,
     auto_process_max_age_hours_override INTEGER,
     language_override TEXT,
     download_user_agent_override TEXT,
@@ -106,6 +114,7 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     cue_snap_confidence_override REAL,
     cue_snap_lead_override REAL,
     cue_snap_lag_override REAL,
+    cue_block_reach_override REAL,
     -- Boundary-snap opt-in flags (NULL/0 = off, 1 = on; no global to inherit)
     silence_snap_enabled INTEGER,
     transition_snap_enabled INTEGER,
@@ -161,6 +170,8 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     keep_original_audio_override INTEGER,
     audio_replacement_sound_override INTEGER,
     audio_mp3_stream_copy_override INTEGER,
+    audio_normalize_override INTEGER,
+    vad_gap_cut_speechless_override INTEGER,
     max_episodes INTEGER,
     only_expose_processed_episodes INTEGER,
     require_manual_approval INTEGER,
@@ -241,6 +252,8 @@ TABLE_DDL['episodes'] = """CREATE TABLE IF NOT EXISTS episodes (
     -- Low-ad-yield policy rerun stamp: set once, ever, when the policy
     -- requeues this episode. NULL means it has not fired.
     low_yield_rerun_at TEXT,
+    -- Mode the last full run processed the episode in; NULL for rows from before it was recorded.
+    processed_mode TEXT,
     -- Provenance of the current reprocess_requested_at stamp: 'jit' for a
     -- play request, NULL for a person or an automatic rerun.
     reprocess_source TEXT,
@@ -275,6 +288,9 @@ TABLE_DDL['episodes'] = """CREATE TABLE IF NOT EXISTS episodes (
     sb_last_error TEXT,
     sb_note TEXT,
     sb_submissions TEXT,
+    sb_votes_cast TEXT,
+    sb_seen_uuids TEXT,
+    sb_recut_markers TEXT,
     yt_metadata_at TEXT,
     quality_rating INTEGER,
     quality_notes TEXT,
@@ -306,6 +322,8 @@ TABLE_DDL['episode_details'] = """CREATE TABLE IF NOT EXISTS episode_details (
     upstream_transcript_json TEXT,
     -- NULL = MinusPod's own Whisper transcript; 'upstream' = imported from the publisher feed.
     transcript_source TEXT,
+    -- Publisher transcript URL the stored 'upstream' segments came from.
+    transcript_source_url TEXT,
     created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
 )"""
@@ -462,7 +480,7 @@ TABLE_DDL['ad_patterns'] = """CREATE TABLE IF NOT EXISTS ad_patterns (
     avg_duration REAL,
     duration_samples INTEGER DEFAULT 0,
     created_by TEXT DEFAULT 'auto',
-    source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('local', 'community', 'imported')),
+    source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('local', 'community', 'imported', 'sponsorblock')),
     community_id TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     submitted_app_version TEXT,
@@ -510,7 +528,8 @@ TABLE_DDL['pattern_corrections'] = """CREATE TABLE IF NOT EXISTS pattern_correct
     fp_suppressed INTEGER DEFAULT 0,
     origin TEXT NOT NULL DEFAULT 'user',
     hold_id TEXT,
-    addressing_mode TEXT
+    addressing_mode TEXT,
+    audio_duration REAL
 )"""
 
 TABLE_DDL['processing_runs'] = """CREATE TABLE IF NOT EXISTS processing_runs (
@@ -524,7 +543,8 @@ TABLE_DDL['processing_runs'] = """CREATE TABLE IF NOT EXISTS processing_runs (
     started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     heartbeat_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     finished_at TEXT,
-    route_snapshot_json TEXT
+    route_snapshot_json TEXT,
+    lane TEXT NOT NULL DEFAULT 'main'
 )"""
 
 TABLE_DDL['upload_reservations'] = """CREATE TABLE IF NOT EXISTS upload_reservations (
@@ -1027,6 +1047,32 @@ TABLE_DDL['community_outbox'] = """CREATE TABLE IF NOT EXISTS community_outbox (
 COMMUNITY_OUTBOX_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_community_outbox_due ON community_outbox(status, next_attempt_at)")
 
+# What was sent to a gPodder server, per target device; the diff compares on url.
+TABLE_DDL['gpodder_pushed'] = """CREATE TABLE IF NOT EXISTS gpodder_pushed (
+    device_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    server_url TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('served', 'upstream_removed')),
+    slug TEXT,
+    pushed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (device_id, url, kind)
+)"""
+
+# Audiobookshelf sync: the podcast created per feed, and the episodes already handed over.
+TABLE_DDL['abs_podcasts'] = """CREATE TABLE IF NOT EXISTS abs_podcasts (
+    slug TEXT PRIMARY KEY,
+    library_item_id TEXT NOT NULL,
+    library_id TEXT NOT NULL,
+    feed_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)"""
+TABLE_DDL['abs_pushed'] = """CREATE TABLE IF NOT EXISTS abs_pushed (
+    slug TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    pushed_at TEXT NOT NULL,
+    PRIMARY KEY (slug, episode_id)
+)"""
+
 # Cut ads a pattern matched, written once with the source at cut time; slug and episode are NULL after a delete.
 TABLE_DDL['pattern_cut_log'] = """CREATE TABLE IF NOT EXISTS pattern_cut_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1429,4 +1475,7 @@ CREATE INDEX IF NOT EXISTS idx_addressing_log_podcast ON addressing_log(podcast_
 """ + TABLE_DDL['community_activity'] + """;
 """ + ";\n".join(COMMUNITY_ACTIVITY_INDEX_SQL) + """;
 """ + TABLE_DDL['community_sponsors'] + """;
+""" + TABLE_DDL['gpodder_pushed'] + """;
+""" + TABLE_DDL['abs_podcasts'] + """;
+""" + TABLE_DDL['abs_pushed'] + """;
 """

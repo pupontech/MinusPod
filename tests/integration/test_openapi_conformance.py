@@ -103,7 +103,9 @@ GET_ROUTES = [
     ('/stats/llm', ''),
     ('/stats/cleanup', ''),
     ('/stats/audio-matching', 'from=2026-11-01&to=2026-11-30'),
+    ('/stats/downloads', ''),
     ('/stats/adsieve', ''),
+    ('/stats/sponsorblock', ''),
     ('/stats/episode-costs', ''),
     ('/stats/spend/attempts', 'slug={slug}&episodeId={episode_id}'),
     ('/stats/episode-costs/runs', 'slug={slug}&episodeId={episode_id}'),
@@ -139,11 +141,14 @@ GET_ROUTES = [
     ('/settings/whisper/capacity', ''),
     ('/settings/provider-budget', ''),
     ('/settings/retention', ''),
+    ('/setup/state', ''),
     ('/settings/offline-queue', ''),
     ('/settings/processing-schedule', ''),
     ('/settings/rate-limit-hold', ''),
     ('/settings/update-check', ''),
     ('/settings/youtube', ''),
+    ('/settings/gpodder', ''),
+    ('/settings/audiobookshelf', ''),
     ('/youtube/search', 'q=example'),
     ('/settings/audio', ''),
     ('/settings/processing-timeouts', ''),
@@ -212,6 +217,9 @@ UNCOVERED = {
     '/system/updates': 'network call',
     '/settings/provider-budget/currencies': 'network call',
     '/settings/community-sync/instance-id': 'needs a stored secret and secret encryption; covered in test_community_sync_settings_routes',
+    '/settings/gpodder/devices': 'network call; covered in test_gpodder_settings_routes',
+    '/settings/audiobookshelf/libraries': 'network call; covered in test_audiobookshelf_settings_routes',
+    '/setup/encryption-key': 'needs a generated key file; covered in test_setup_routes',
     '/settings/youtube/sb-user-id': 'needs a stored secret and secret encryption; covered in test_youtube_settings_api',
     '/settings/provider-budget/rate/{currency}': 'network call',
     '/system/config-backup': 'binary or streaming body',
@@ -355,6 +363,20 @@ def test_pattern_stats_with_sponsorless_patterns_matches_spec(seeded):
         db.delete_ad_pattern(stale)
         db.delete_ad_pattern(noisy)
         db.delete_ad_pattern(outro)
+
+
+def test_processing_with_an_active_job_matches_spec(seeded):
+    from api import get_status_service
+    client, headers = seeded
+    service = get_status_service()
+    service.start_job(SLUG, EPISODE_ID, 'Episode 1', 'Conformance Test Show')
+    try:
+        response = client.get('/api/v1/episodes/processing', headers=headers)
+        assert_response_conforms('get', '/episodes/processing', response)
+        active = [e for e in response.get_json() if e['episodeId'] == EPISODE_ID]
+        assert active and isinstance(active[0]['startedAt'], str)
+    finally:
+        service.clear_if_matches(SLUG, EPISODE_ID)
 
 
 def test_delete_pattern_audio_matches_spec(seeded):

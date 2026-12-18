@@ -88,8 +88,7 @@ function ChapterGeometryBlock({
       <div>
         <h4 className={subHeading}>Chapter density</h4>
         <p className="text-xs text-muted-foreground mt-0.5">
-          How long a typical chapter runs, the shortest one kept, and how much
-          transcript each detection call sees. Applies on the next episode.
+          Typical chapter length, shortest chapter kept, and transcript per detection call. Applies on the next episode.
         </p>
       </div>
 
@@ -162,10 +161,14 @@ interface Podcasting20SectionProps {
   chaptersEnabled: boolean;
   chaptersInNotes: boolean;
   reviewLinksInNotes: boolean;
+  processingSummaryInNotes: boolean;
+  usePublisherAssets: boolean;
   onVttTranscriptsEnabledChange: (enabled: boolean) => void;
   onChaptersEnabledChange: (enabled: boolean) => void;
   onChaptersInNotesChange: (enabled: boolean) => void;
   onReviewLinksInNotesChange: (enabled: boolean) => void;
+  onProcessingSummaryInNotesChange: (enabled: boolean) => void;
+  onUsePublisherAssetsChange: (enabled: boolean) => void;
   chaptersMode: 'auto' | 'generate' | 'off';
   onChaptersModeChange: (mode: 'auto' | 'generate' | 'off') => void;
   unsupportedChaptersRoute?: string | null;
@@ -178,10 +181,14 @@ function Podcasting20Section({
   chaptersEnabled,
   chaptersInNotes,
   reviewLinksInNotes,
+  processingSummaryInNotes,
+  usePublisherAssets,
   onVttTranscriptsEnabledChange,
   onChaptersEnabledChange,
   onChaptersInNotesChange,
   onReviewLinksInNotesChange,
+  onProcessingSummaryInNotesChange,
+  onUsePublisherAssetsChange,
   chaptersMode,
   onChaptersModeChange,
   unsupportedChaptersRoute = null,
@@ -225,17 +232,24 @@ function Podcasting20Section({
 
         {adChapters && <AdChaptersBlock {...adChapters} />}
 
+        <ToggleRow checked={usePublisherAssets} onChange={onUsePublisherAssetsChange}
+          label="Use publisher transcript and chapters">
+          In Skip ad detection mode, use the publisher's transcript and chapters when they fit the audio. Feeds can override this.
+        </ToggleRow>
+
         <ToggleRow checked={chaptersInNotes} onChange={onChaptersInNotesChange}
           label="List chapters in episode descriptions">
-          Append the chapter list (timestamp and title) to each episode&apos;s
-          description in the served feed and on the episode page, for apps
-          that only show chapters during playback. Feeds can override this.
+          Appends timestamps and titles to each episode description, for apps that show chapters only during playback. Feeds can override this.
+        </ToggleRow>
+
+        <ToggleRow checked={processingSummaryInNotes} onChange={onProcessingSummaryInNotesChange}
+          label="Add a processing summary to episode descriptions">
+          Adds what was removed and the processing mode to each processed episode. Feeds can override this.
         </ToggleRow>
 
         <ToggleRow checked={reviewLinksInNotes} onChange={onReviewLinksInNotesChange}
           label="Add review links to episode descriptions">
-          Links to the episode page and one-tap thumbs up and thumbs down ratings, shown to
-          anyone reading the feed. Feeds can override this.
+          Adds links to the episode page and thumbs up/down ratings, visible to anyone reading the feed. Feeds can override this.
         </ToggleRow>
 
         {geometry && (

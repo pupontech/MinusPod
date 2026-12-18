@@ -20,6 +20,8 @@ export const HOLD_REASON_LABELS: Record<HoldReason, string> = {
   no_transcript_evidence: 'No ad language in transcript',
   transcript_differential_unreviewed: 'Upstream transcript omits this span',
   transcript_loop: 'Whisper repetition loop',
+  confirm_audio_changed: 'Audio changed since confirm',
+  high_cut_share: 'Large share of episode',
 };
 
 // Tooltip text for each hold reason.
@@ -31,18 +33,20 @@ export const HOLD_REASON_TITLES: Record<HoldReason, string> = {
   reviewer_contradiction: 'The reviewer disagreed with the detected boundaries',
   reviewer_boundary_conflict: 'The reviewer proposed a boundary that crosses protected ad evidence',
   reviewer_inconclusive_bounds: 'The reviewer could not verify both cut boundaries',
-  reviewer_failed: 'The reviewer could not be reached and no independent evidence backs the bounds',
+  reviewer_failed: 'Reviewer unreachable, and no independent evidence backs the bounds',
   reviewer_reject_conflict: 'The reviewer rejected a span that carries measured ad evidence',
-  estimated_pattern_bounds: 'Text-pattern span whose phrases did not place its bounds, outside the measured ad bounds',
-  verification_miss: 'A standalone catch from the verification pass, held for a second opinion',
-  verification_kept_conflict: 'A verification-pass catch runs into audio the category settings keep',
+  estimated_pattern_bounds: 'Text-pattern bounds are estimated and lie outside the measured ad bounds',
+  verification_miss: 'Found only by the verification pass, held for a second opinion',
+  verification_kept_conflict: 'A verification-pass catch overlaps audio the category settings keep',
   differential_uncorroborated: 'Audio differs across fetches with no corroborating signal',
-  large_vad_gap_extension: 'Untranscribed audio exceeded the safe adjacency-only extension limit',
+  large_vad_gap_extension: 'Untranscribed audio exceeded the adjacency-only extension limit',
   cue_template_unproven: "This cue template hasn't cut a confirmed ad yet",
   cue_low_confidence: 'The cue match fell below the cut-confidence threshold',
   no_transcript_evidence: "No sponsor, link, promo code or ad phrase in this span's transcript",
-  transcript_differential_unreviewed: 'This span is missing from the upstream transcript, and no other detector confirmed it is an ad.',
-  transcript_loop: 'The transcript here is a repeating loop, so it cannot show whether this span is an ad.',
+  transcript_differential_unreviewed: 'Missing from the upstream transcript, and no other detector confirmed it is an ad.',
+  transcript_loop: 'The transcript loops here, so it cannot show whether this span is an ad.',
+  confirm_audio_changed: 'You confirmed this ad against an earlier download, and the audio has changed since',
+  high_cut_share: 'These cuts have no supporting evidence and together exceed the cut share limit.',
 };
 
 // A reason string the UI does not know yet (a newer backend) still gets a

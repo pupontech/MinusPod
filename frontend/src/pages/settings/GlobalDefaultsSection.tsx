@@ -1,8 +1,8 @@
 import CollapsibleSection from '../../components/CollapsibleSection';
 import { LOW_AD_YIELD_ACTION_LABELS } from '../../utils/lowAdYield';
 import type { EpisodeLogLevel, LowAdYieldAction } from '../../api/types';
-import { AUTO_PROCESS_WINDOW } from '../../api/types';
-import NumberInput from '../../components/NumberInput';
+import { AUTO_PROCESS_WINDOW, FEED_ADD_BACKFILL } from '../../api/types';
+import NumberInput, { parseInteger } from '../../components/NumberInput';
 import ToggleSwitch from '../../components/ToggleSwitch';
 import PodpingServersSection from './PodpingServersSection';
 import { selectBase, labelBase } from '../../components/fieldStyles';
@@ -12,6 +12,8 @@ interface GlobalDefaultsSectionProps {
   onAutoProcessEnabledChange: (enabled: boolean) => void;
   autoProcessMaxAgeHours: number;
   onAutoProcessMaxAgeHoursChange: (hours: number) => void;
+  feedAddBackfillCount: number;
+  onFeedAddBackfillCountChange: (count: number) => void;
   dormantFeedDays: number;
   onDormantFeedDaysChange: (days: number) => void;
   rssRefreshIntervalMinutes: number;
@@ -30,6 +32,12 @@ interface GlobalDefaultsSectionProps {
   onFeedItunesBlockChange: (enabled: boolean) => void;
   requireManualApprovalDefault: boolean;
   onRequireManualApprovalDefaultChange: (enabled: boolean) => void;
+  preciseCutEdges: boolean;
+  onPreciseCutEdgesChange: (enabled: boolean) => void;
+  cutEdgePauseDropDb: number;
+  onCutEdgePauseDropDbChange: (value: number) => void;
+  cutEdgeCrossfadeMs: number;
+  onCutEdgeCrossfadeMsChange: (value: number) => void;
   heldWidenSeconds: number;
   onHeldWidenSecondsChange: (value: number) => void;
   lowAdYieldAction: LowAdYieldAction;
@@ -49,6 +57,8 @@ function GlobalDefaultsSection({
   onAutoProcessEnabledChange,
   autoProcessMaxAgeHours,
   onAutoProcessMaxAgeHoursChange,
+  feedAddBackfillCount,
+  onFeedAddBackfillCountChange,
   dormantFeedDays,
   onDormantFeedDaysChange,
   rssRefreshIntervalMinutes,
@@ -67,6 +77,12 @@ function GlobalDefaultsSection({
   onOnlyExposeProcessedDefaultChange,
   requireManualApprovalDefault,
   onRequireManualApprovalDefaultChange,
+  preciseCutEdges,
+  onPreciseCutEdgesChange,
+  cutEdgePauseDropDb,
+  onCutEdgePauseDropDbChange,
+  cutEdgeCrossfadeMs,
+  onCutEdgeCrossfadeMsChange,
   heldWidenSeconds,
   onHeldWidenSecondsChange,
   lowAdYieldAction,
@@ -113,7 +129,7 @@ function GlobalDefaultsSection({
             </span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            When a feed refresh discovers a new episode, queue it for processing automatically. Per-feed Auto-Process can override this.
+            Queues each newly discovered episode for processing. Per-feed Auto-Process can override this.
           </p>
         </div>
 
@@ -130,14 +146,38 @@ function GlobalDefaultsSection({
               max={AUTO_PROCESS_WINDOW.max}
               step={1}
               fallback={AUTO_PROCESS_WINDOW.default}
-              parse={(text) => Math.round(parseFloat(text))}
+              parse={parseInteger}
               ariaDescribedBy="autoProcessMaxAgeHours-help"
               onCommit={onAutoProcessMaxAgeHoursChange}
             />
             <span className="text-sm text-muted-foreground">hours ({AUTO_PROCESS_WINDOW.min} to {AUTO_PROCESS_WINDOW.max})</span>
           </div>
           <p id="autoProcessMaxAgeHours-help" className="mt-2 text-sm text-muted-foreground">
-            Newly discovered episodes older than this are left as discovered until you process them. If this instance runs only now and then, set it to cover the longest gap between runs.
+            Newly discovered episodes older than this wait until you process them. Set it longer than the gap between runs.
+          </p>
+        </div>
+
+        {/* Backfill on add */}
+        <div className="pt-4 border-t border-border">
+          <label htmlFor="feedAddBackfillCount" className={labelBase}>
+            Episodes to process when a feed is added
+          </label>
+          <div className="flex items-center gap-3">
+            <NumberInput
+              id="feedAddBackfillCount"
+              value={feedAddBackfillCount}
+              min={FEED_ADD_BACKFILL.min}
+              max={FEED_ADD_BACKFILL.max}
+              step={1}
+              fallback={FEED_ADD_BACKFILL.default}
+              parse={parseInteger}
+              ariaDescribedBy="feedAddBackfillCount-help"
+              onCommit={onFeedAddBackfillCountChange}
+            />
+            <span className="text-sm text-muted-foreground">episodes ({FEED_ADD_BACKFILL.min} to {FEED_ADD_BACKFILL.max})</span>
+          </div>
+          <p id="feedAddBackfillCount-help" className="mt-2 text-sm text-muted-foreground">
+            The newest episodes are processed regardless of age. 0 turns it off.
           </p>
         </div>
 
@@ -159,7 +199,7 @@ function GlobalDefaultsSection({
             <span className="text-sm text-muted-foreground">days, 0 to turn off</span>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
-            A feed no podcast app has fetched for this many days is dormant and stops auto-processing new episodes. Episodes still process when played, and auto-process resumes on the next feed fetch. A feed with Auto-Process set to Enabled is never paused.
+            A feed no app has fetched for this many days is dormant and pauses auto-processing until its next fetch. Feeds set to Enabled are exempt.
           </p>
         </div>
 
@@ -192,7 +232,7 @@ function GlobalDefaultsSection({
             <span className="text-sm font-medium text-foreground">Adapt refresh to each feed</span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            Adaptive refresh checks busy feeds often and quiet feeds less often, and backs off when a host is failing or asks us to wait. When off, every feed is checked on the interval above; a host's request to wait and failure backoff still apply.
+            Adaptive refresh checks busy feeds often and quiet feeds less often, and backs off when a host is failing or asks to wait. When off, every feed uses the interval above; host wait requests and failure backoff still apply.
           </p>
           {adaptiveRefreshEnabled && (
             <div className="mt-3">
@@ -262,7 +302,7 @@ function GlobalDefaultsSection({
             <span className="text-sm text-muted-foreground">episodes (10-500)</span>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
-            Caps how many recent episodes appear in each podcast's served RSS feed. Per-feed Max Episodes can override this.
+            Caps how many recent episodes appear in each served RSS feed. Per-feed Max Episodes can override this.
           </p>
         </div>
 
@@ -283,7 +323,7 @@ function GlobalDefaultsSection({
             ))}
           </select>
           <p id="lowAdYieldAction-help" className="mt-2 text-sm text-muted-foreground">
-            When an episode finishes with far less ad time removed than its feed usually yields, run this action automatically (once per episode).
+            When an episode finishes with far less ad time removed than its feed usually yields, runs this action once per episode.
           </p>
         </div>
 
@@ -308,8 +348,7 @@ function GlobalDefaultsSection({
             <span className="text-sm text-muted-foreground">days (0-365)</span>
           </div>
           <p id="episodeLogLevel-help" className="mt-2 text-sm text-muted-foreground">
-            Each run writes its pipeline log to disk, readable on the episode page. 0 keeps
-            nothing and deletes what is already stored. A feed can opt out in its own settings.
+            Keeps each run's pipeline log, shown on the episode page, for this many days. 0 keeps nothing and deletes stored logs.
           </p>
           <label
             htmlFor="episodeLogLevel"
@@ -328,8 +367,7 @@ function GlobalDefaultsSection({
             <option value="info">Info and above</option>
           </select>
           <p id="episodeLogLevel-help-2" className="mt-2 text-sm text-muted-foreground">
-            Run logs keep what the server already logs, so debug lines appear only when
-            LOG_LEVEL is debug too.
+            Run logs keep only what the server logs, so debug lines need LOG_LEVEL set to debug too.
           </p>
         </div>
 
@@ -346,7 +384,7 @@ function GlobalDefaultsSection({
             </span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            Hides upstream episodes that haven't finished processing from served RSS feeds, so podcast apps don't auto-download an episode that would 503. Per-feed override is available on each feed's settings.
+            Hides unprocessed episodes from served RSS feeds so podcast apps don't auto-download one that would return a 503. Each feed can override this.
           </p>
         </div>
 
@@ -363,7 +401,7 @@ function GlobalDefaultsSection({
             </span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            Adds itunes:block so app directories skip your feeds and Pocket Casts stops matching them to the public show. Feeds Pocket Casts already matched need to be added again.
+            Adds itunes:block so directories skip your feeds and Pocket Casts stops matching the public show. Feeds already matched must be re-added.
           </p>
         </div>
 
@@ -380,8 +418,71 @@ function GlobalDefaultsSection({
             </span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            New episodes stay out of the served feed until you approve them on the episode page or the Queue's Episode review tab. A recut approves the episode. Per-feed override is available on each feed's settings.
+            Processed episodes stay out of the served feed until approved on the episode page or the Queue's Episode review tab. A recut approves the episode.
           </p>
+        </div>
+
+        {/* Precise cut edges */}
+        <div className="pt-4 border-t border-border">
+          <label className="flex items-center gap-3 cursor-pointer">
+            <ToggleSwitch
+              checked={preciseCutEdges}
+              onChange={onPreciseCutEdgesChange}
+              ariaLabel="Precise cut edges"
+            />
+            <span className="text-sm font-medium text-foreground">
+              Precise cut edges
+            </span>
+          </label>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Moves each cut edge up to 1.5 s into the nearest pause, so no cut splits a word.
+          </p>
+          {preciseCutEdges && (
+            <div className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="cutEdgePauseDropDb" className={labelBase}>
+                  Pause drop below speech (dB)
+                </label>
+                <div className="flex items-center gap-3">
+                  <NumberInput
+                    id="cutEdgePauseDropDb"
+                    value={cutEdgePauseDropDb}
+                    min={6}
+                    max={40}
+                    step={0.5}
+                    fallback={15}
+                    ariaDescribedBy="cutEdgePauseDropDb-help"
+                    onCommit={onCutEdgePauseDropDbChange}
+                  />
+                  <span className="text-sm text-muted-foreground">dB (6 to 40)</span>
+                </div>
+                <p id="cutEdgePauseDropDb-help" className="mt-2 text-sm text-muted-foreground">
+                  How many dB below the surrounding speech a pause next to a cut edge must sit (default 15).
+                </p>
+              </div>
+              <div>
+                <label htmlFor="cutEdgeCrossfadeMs" className={labelBase}>
+                  Cut edge crossfade (ms)
+                </label>
+                <div className="flex items-center gap-3">
+                  <NumberInput
+                    id="cutEdgeCrossfadeMs"
+                    value={cutEdgeCrossfadeMs}
+                    min={0}
+                    max={200}
+                    step={5}
+                    fallback={40}
+                    ariaDescribedBy="cutEdgeCrossfadeMs-help"
+                    onCommit={onCutEdgeCrossfadeMsChange}
+                  />
+                  <span className="text-sm text-muted-foreground">ms (0 to 200)</span>
+                </div>
+                <p id="cutEdgeCrossfadeMs-help" className="mt-2 text-sm text-muted-foreground">
+                  Equal-power crossfade length where kept audio meets kept audio without a replacement clip (0 keeps plain cuts, default 40).
+                </p>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Widen held ads */}
@@ -403,7 +504,7 @@ function GlobalDefaultsSection({
             <span className="text-sm text-muted-foreground">seconds (0 to 120)</span>
           </div>
           <p id="heldWidenSeconds-help" className="mt-2 text-sm text-muted-foreground">
-            At 0, a held ad's edges stay within the reviewed span (plus or minus half a second). A higher value lets you move them that far outside it, stopping at neighbouring ads, and makes Adjust approve the held ad at once. Applies to all feeds.
+            How far a held ad's edges can move outside the reviewed span (0 keeps them within 0.5 s). Above 0, Adjust approves the ad at once.
           </p>
         </div>
 

@@ -47,6 +47,12 @@ vi.mock('../../api/cueTemplates', () => ({
 }));
 
 const mockGetSettings = vi.fn();
+const mockGetAudiobookshelf = vi.fn();
+
+vi.mock('../../api/audiobookshelf', () => ({
+  AUDIOBOOKSHELF_QUERY_KEY: ['audiobookshelfSettings'],
+  getAudiobookshelfSettings: (...args: unknown[]) => mockGetAudiobookshelf(...args),
+}));
 
 vi.mock('../../api/settings', () => ({
   getSettings: (...args: unknown[]) => mockGetSettings(...args),
@@ -65,6 +71,7 @@ function makeFeed(overrides: Partial<Feed> = {}): Feed {
 }
 
 mockGetSettings.mockResolvedValue({});
+mockGetAudiobookshelf.mockResolvedValue({ enabled: false });
 
 function makeCueTemplate(overrides: Partial<CueTemplate> = {}): CueTemplate {
   return {
@@ -126,6 +133,7 @@ describe('Feed audio output inheritance', () => {
     mockGetSettings.mockResolvedValue({
       audioReplacementSoundEnabled: { value: false, isDefault: false },
       audioMp3StreamCopyEnabled: { value: true, isDefault: false },
+      audioNormalizeEnabled: { value: true, isDefault: false },
     });
     mockUpdateFeed.mockResolvedValue(makeFeed());
   });
@@ -150,6 +158,27 @@ describe('Feed audio output inheritance', () => {
     await waitFor(() => expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audioReplacementSoundOverride: null }));
     await user.selectOptions(screen.getByLabelText('MP3 stream copy'), '');
     await waitFor(() => expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audioMp3StreamCopyOverride: null }));
+  });
+});
+
+describe('FeedSettingsPanel audio leveling override', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetSettings.mockResolvedValue({ audioNormalizeEnabled: { value: true, isDefault: false } });
+    mockUpdateFeed.mockResolvedValue(makeFeed());
+  });
+
+  it('shows the global value and saves on, off and inherit', async () => {
+    const user = userEvent.setup();
+    renderPanel(makeFeed({ audioNormalizeOverride: null }));
+    const select = await screen.findByLabelText('Audio leveling');
+    await waitFor(() => expect(within(select).getByRole('option', { name: 'Use global (on)' })).toBeDefined());
+    await user.selectOptions(select, 'off');
+    await waitFor(() => expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audioNormalizeOverride: false }));
+    await user.selectOptions(select, 'on');
+    await waitFor(() => expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audioNormalizeOverride: true }));
+    await user.selectOptions(select, '');
+    await waitFor(() => expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audioNormalizeOverride: null }));
   });
 });
 
@@ -413,7 +442,7 @@ describe('FeedSettingsPanel failed saves for queue controls', () => {
     expect(select.value).toBe('low');
     expect(select.getAttribute('aria-describedby')).toBe('feed-queue-priority-help feed-queue-priority-error');
     expect(document.getElementById('feed-queue-priority-error')).toBe(alert);
-    expect(document.getElementById('feed-queue-priority-help')?.textContent).toContain('High processes before');
+    expect(document.getElementById('feed-queue-priority-help')?.textContent).toContain('High runs before');
   });
 
   it('describes the select by the help text alone when there is no error', () => {
@@ -717,7 +746,7 @@ describe('FeedSettingsPanel segment action overrides (#565)', () => {
   it('describes what Mark does alongside Remove, Beep, and Keep', async () => {
     renderPanel(makeFeed());
     expect(await screen.findByText(
-      'Mark leaves it in and adds a chapter a player can skip.',
+      'Mark leaves it and adds a skippable chapter.',
       { exact: false },
     )).toBeDefined();
   });
@@ -1862,6 +1891,7 @@ describe('FeedSettingsPanel draft protection for non-notes fields', () => {
 describe.each([
   { label: 'chapters in description', name: 'Chapters in descriptions', field: 'chaptersInNotes' },
   { label: 'review links', name: 'Review links in descriptions', field: 'reviewLinksInNotes' },
+  { label: 'processing summary', name: 'Processing summary in descriptions', field: 'processingSummaryInNotes' },
 ])('FeedSettingsPanel $label control', ({ name, field }) => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1883,6 +1913,37 @@ describe.each([
     renderPanel(makeFeed({ [field]: 'off' }));
     await userEvent.selectOptions(screen.getByRole('combobox', { name }), '');
     expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { [field]: null });
+  });
+});
+
+describe('FeedSettingsPanel publisher assets control', () => {
+  const name = 'Use publisher transcript and chapters';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUpdateFeed.mockResolvedValue(makeFeed());
+  });
+
+  it.each(['standard', 'keep_content', 'passthrough', 'cue_only'] as const)('is hidden in %s mode', (mode) => {
+    renderPanel(makeFeed({ processingMode: mode }));
+    expect(screen.queryByRole('combobox', { name })).toBeNull();
+  });
+
+  it('shows the global default in Skip ad detection mode', () => {
+    renderPanel(makeFeed({ processingMode: 'skip_detection' }));
+    expect((screen.getByRole('combobox', { name }) as HTMLSelectElement).value).toBe('');
+  });
+
+  it('selecting On fires updateFeed with the override on', async () => {
+    renderPanel(makeFeed({ processingMode: 'skip_detection' }));
+    await userEvent.selectOptions(screen.getByRole('combobox', { name }), 'on');
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { usePublisherAssets: 'on' });
+  });
+
+  it('selecting the default clears the override', async () => {
+    renderPanel(makeFeed({ processingMode: 'skip_detection', usePublisherAssets: 'off' }));
+    await userEvent.selectOptions(screen.getByRole('combobox', { name }), '');
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { usePublisherAssets: null });
   });
 });
 
@@ -2150,7 +2211,7 @@ describe('FeedSettingsPanel under LLM provider None', () => {
     const select = screen.getByLabelText('Processing mode:') as HTMLSelectElement;
     await waitFor(() => expect((within(select).getByRole('option', { name: /Keep content only/ }) as HTMLOptionElement).disabled).toBe(true));
     const text = select.getAttribute('aria-describedby')!.split(' ').map((id) => document.getElementById(id)?.textContent).join('|');
-    expect(text).toContain('Detects ads with text patterns, audio fingerprints, audio cues and cross-fetch comparison');
+    expect(text).toContain('Cuts ads found by text patterns, audio fingerprints and SponsorBlock marks');
     expect(text.match(/LLM provider is set to None/g)).toHaveLength(1);
     expect(text).toContain('Keep content only is unavailable. LLM provider is set to None.');
   });
@@ -2228,5 +2289,86 @@ describe('FeedSettingsPanel ad platform override', () => {
     expect(screen.getByText('Text hint: unlisted-host')).toBeDefined();
     await screen.findByText('Add network');
     expect(screen.queryByRole('button', { name: 'Use as platform' })).toBeNull();
+  });
+});
+
+describe('FeedSettingsPanel Audiobookshelf exclusion switch', () => {
+  const NAME = 'Exclude from sync';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetSettings.mockResolvedValue({});
+    mockGetAudiobookshelf.mockResolvedValue({ enabled: true });
+    mockUpdateFeed.mockResolvedValue(makeFeed());
+  });
+
+  it('is hidden while the integration is off', async () => {
+    mockGetAudiobookshelf.mockResolvedValue({ enabled: false });
+    renderPanel(makeFeed());
+    await waitFor(() => expect(mockGetAudiobookshelf).toHaveBeenCalled());
+    expect(screen.queryByRole('switch', { name: NAME })).toBeNull();
+  });
+
+  it('is hidden when the settings request fails', async () => {
+    mockGetAudiobookshelf.mockRejectedValue(new Error('boom'));
+    renderPanel(makeFeed());
+    await waitFor(() => expect(mockGetAudiobookshelf).toHaveBeenCalled());
+    expect(screen.queryByRole('switch', { name: NAME })).toBeNull();
+  });
+
+  it('renders off by default and turning it on fires updateFeed', async () => {
+    renderPanel(makeFeed());
+    const toggle = await screen.findByRole('switch', { name: NAME });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await userEvent.click(toggle);
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audiobookshelfSyncExcluded: true });
+  });
+
+  it('shows an excluded feed as on and turning it off fires updateFeed', async () => {
+    renderPanel(makeFeed({ audiobookshelfSyncExcluded: true }));
+    const toggle = await screen.findByRole('switch', { name: NAME });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    await userEvent.click(toggle);
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { audiobookshelfSyncExcluded: false });
+  });
+});
+
+describe('FeedSettingsPanel speech-free gaps override', () => {
+  const SELECT = 'Cut speech-free gaps next to ads';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetSettings.mockResolvedValue({ vadGapCutSpeechlessAdjacent: { value: false, isDefault: true } });
+    mockUpdateFeed.mockResolvedValue(makeFeed());
+  });
+
+  it('defaults to inheriting and names the global choice', async () => {
+    renderPanel(makeFeed());
+    const select = screen.getByRole('combobox', { name: SELECT }) as HTMLSelectElement;
+    expect(select.value).toBe('');
+    expect(await within(select).findByRole('option', { name: 'Use global setting (keep)' })).toBeDefined();
+  });
+
+  it('names a global cut when the setting is on', async () => {
+    mockGetSettings.mockResolvedValue({ vadGapCutSpeechlessAdjacent: { value: true, isDefault: false } });
+    renderPanel(makeFeed());
+    const select = screen.getByRole('combobox', { name: SELECT });
+    expect(await within(select).findByRole('option', { name: 'Use global setting (cut)' })).toBeDefined();
+  });
+
+  it('sends true for Cut, false for Keep and null to inherit', async () => {
+    renderPanel(makeFeed());
+    const select = screen.getByRole('combobox', { name: SELECT });
+    await userEvent.selectOptions(select, 'cut');
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { vadGapCutSpeechlessOverride: true });
+    await userEvent.selectOptions(select, 'keep');
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { vadGapCutSpeechlessOverride: false });
+    await userEvent.selectOptions(select, '');
+    expect(mockUpdateFeed).toHaveBeenCalledWith('test-feed', { vadGapCutSpeechlessOverride: null });
+  });
+
+  it('renders an explicit feed override', () => {
+    renderPanel(makeFeed({ vadGapCutSpeechlessOverride: false }));
+    expect((screen.getByRole('combobox', { name: SELECT }) as HTMLSelectElement).value).toBe('keep');
   });
 });

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from tests import credential_scrub  # noqa: F401  (scrubs provider credentials on import)
 from database import Database
+import secrets_crypto
 from llm_client import clear_settings_cache
 from storage import Storage
 from tests.model_guard import _no_real_model_loads  # noqa: F401  (autouse fixture)
@@ -85,6 +86,14 @@ _THREAD_ALLOWLIST = (
     'asyncio_',  # event-loop helpers of third-party clients
 )
 _THREAD_JOIN_TIMEOUT_S = 5.0
+
+
+@pytest.fixture(autouse=True)
+def _no_generated_encryption_key():
+    """App import on a fresh test database generates a key file; tests that need one create it themselves."""
+    secrets_crypto.key_file_path().unlink(missing_ok=True)
+    secrets_crypto.reset_cache()
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -318,6 +327,19 @@ def app_client():
 
     with app.test_client() as client:
         yield client
+
+
+@pytest.fixture
+def no_served_rebuild():
+    """Stub the served-feed rebuilds a feed PATCH, finalize or settings change triggers; yields the mocks."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    with patch('main_app.feeds.refresh_rss_feed') as refresh, \
+         patch('main_app.feeds.rebuild_all_served_feeds', create=True) as rebuild_all, \
+         patch('recents_feed.rebuild_recents_feed') as recents:
+        yield SimpleNamespace(refresh_rss_feed=refresh, rebuild_all_served_feeds=rebuild_all,
+                              rebuild_recents_feed=recents)
 
 
 @pytest.fixture(autouse=True)

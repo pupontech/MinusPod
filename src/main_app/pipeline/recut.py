@@ -6,14 +6,12 @@ import os
 import shutil
 from audio_processor import AudioProcessor
 from database.podcasts import is_youtube_feed
-from cancel import (
-    ProcessingCancelled, _check_cancel,
-)
+from cancel import ProcessingCancelled, ProcessingHardTimeout, _check_cancel
 
 from utils.audio import get_audio_codec
 from utils.markers import (EDGE_TOLERANCE, clip_merge_spans, covering_confirm, finalize_holds,
                            held_review_window, is_auto_closed,
-                           parse_ad_markers, reviewer_hold_stands,
+                           parse_ad_markers, recut_hold_stands,
                            reject_barriers, reviewer_reject_stands,
                            spans_match, stored_hold_reason)
 
@@ -21,12 +19,12 @@ from utils.correction_guard import correction_skip_reason, id_suffix, same_span
 from utils.time import overlap_seconds
 
 from config import (
-    count_not_cut, resolve_segment_category_actions_map,
+    PROCESSING_MODE_PASSTHROUGH, count_not_cut, resolve_segment_category_actions_map,
     resolve_transcript_differential,
     resolve_max_ad_duration_override,
     resolve_ad_detection_exclude_start_seconds,
     resolve_cue_gated_approval, resolve_held_widen_seconds, resolve_hold_for_review,
-    resolve_max_boundary_shift,
+    resolve_max_boundary_shift, resolve_cut_edge_pause_drop_db, resolve_edge_crossfade_s,
 )
 
 from utils.constants import EpisodeStatus
@@ -127,6 +125,15 @@ def _apply_boundary_adjustments(slug, episode_id, all_ads, episode=None,
         log_info(f"[{slug}:{episode_id}] Recut: applied {applied} boundary adjustment(s)")
 
 
+def _stored_silence_spans(slug, episode_id):
+    """Silence spans the last full run's analyzer stored (original coordinates), or None."""
+    try:
+        analysis = json.loads(db.get_episode_audio_analysis(slug, episode_id) or 'null')
+    except (TypeError, ValueError):
+        return None
+    return analysis.get('silence_spans') if isinstance(analysis, dict) else None
+
+
 def _split_recut_counts(total_cut, verification_count):
     """Split a recut's cut total into (first pass, verification).
 
@@ -139,7 +146,8 @@ def _split_recut_counts(total_cut, verification_count):
 def _build_recut_ad_list(slug, episode_id, segments, episode_duration,
                           episode_description, min_cut_confidence,
                           podcast_id=None, segment_actions=None, *, corrections,
-                          episode_row=None, podcast_row=None, hold_for_review=None):
+                          episode_row=None, podcast_row=None, hold_for_review=None,
+                          extra_markers=None):
     """Build the cut list for a recut from stored detections plus the user's edits.
 
     No re-detection: manual adds already live in ad_markers_json, boundary
@@ -152,7 +160,8 @@ def _build_recut_ad_list(slug, episode_id, segments, episode_duration,
 
     episode = (episode_row if episode_row is not None
                else db.get_episode(slug, episode_id)) or {}
-    all_ads = parse_ad_markers(episode.get('ad_markers_json')) or []
+    all_ads = [*(parse_ad_markers(episode.get('ad_markers_json')) or []),
+               *(dict(m) for m in extra_markers or ())]
     podcast_row = podcast_row or db.get_podcast_by_slug(slug)
     all_ads = detect.reconcile_description_chapter(
         all_ads, episode_description, episode_duration,
@@ -192,7 +201,7 @@ def _build_recut_ad_list(slug, episode_id, segments, episode_duration,
     for a in all_ads:
         if reviewer_reject_stands(a, confirmed_corrections):
             continue  # AdValidator derives and finalizes the reject
-        if reviewer_hold_stands(a, confirmed_corrections) or (
+        if recut_hold_stands(a, confirmed_corrections) or (
                 is_auto_closed(a) and covering_confirm(
                     a['start'], a['end'], confirmed_corrections, prefer_confirmed_span=True) is None):
             # A closed hold returns to its hold unless a person confirmed it; the end-of-recut close redoes it.
@@ -331,6 +340,7 @@ def _passthrough_episode(slug, episode_id, episode_url, episode_title,
             audio_path = transcribe._download_episode_audio(
                 episode_url, podcast=podcast, outcome=download_outcome)
         _check_cancel(cancel_event, slug, episode_id)
+        common.record_file_size(run_stats, 'original_size_bytes', audio_path)
 
         duration = audio_processor.get_audio_duration(audio_path)
         if not duration:
@@ -371,11 +381,13 @@ def _passthrough_episode(slug, episode_id, episode_url, episode_title,
         final_path = storage.get_episode_path(slug, episode_id, version=new_version)
         shutil.move(audio_path, final_path)
         audio_path = None
+        common.record_file_size(run_stats, 'processed_size_bytes', final_path)
 
         # Network work runs after the publication-owner fence.
         run_stats.update(passthrough_assets.import_upstream_assets(
             slug, episode_id, episode_data, podcast, outcome=download_outcome))
         run_stats['downloaded_duration'] = round(duration, 2)
+        run_stats['processed_mode'] = PROCESSING_MODE_PASSTHROUGH
         finalize._finalize_episode(slug, episode_id, episode_title, podcast_name,
                            pass1_cut_count=0, verification_count=0,
                            first_pass_count=0,
@@ -387,7 +399,7 @@ def _passthrough_episode(slug, episode_id, episode_url, episode_title,
                            hold_for_approval=hold_for_approval, podcast_row=podcast)
         common._publish_status('complete_job', slug, episode_id)
 
-    except ProcessingCancelled:
+    except (ProcessingCancelled, ProcessingHardTimeout):
         raise
     except Exception as e:
         failure._handle_processing_failure(slug, episode_id, episode_title, podcast_name,
@@ -436,7 +448,9 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
                     episode_description, start_time, cancel_event=None,
                     run_stats=None, verification_count=0,
                     audio_cue_detections=0, owns_failure=True, progress=None,
-                    podcast_row=None, hold_for_approval=False):
+                    podcast_row=None, hold_for_approval=False, extra_markers=None,
+                    precise_cut_edges=False, cut_edge_pause_drop_db=None,
+                    edge_crossfade_s=None):
     """Recut mode (#422): re-cut the retained original from current ad detections.
 
     Re-times the saved transcript; no download, transcription, detection, LLM or
@@ -450,12 +464,14 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
     history row, so a folded approval recut keeps the run's stats.
     podcast_row is the caller's already-fetched podcasts row.
     hold_for_approval=True keeps an in-run recut under the manual-approval rule.
+    extra_markers are added to the stored markers for this cut and saved with them on success.
     owns_failure=False leaves the failure to the caller. ``progress`` is a dict
     the recut stamps 'mutated' on before it overwrites the episode's audio, so a
     caller that falls back knows whether anything it would finalize is intact.
     Markers saved before a later failure are restored from entry."""
 
     work_path = None
+    processed_path = None
     markers_saved = False
     episode_data = db.get_episode(slug, episode_id)
 
@@ -481,12 +497,12 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
         if not segments and (episode_data or {}).get('has_transcript'):
             raise Exception("No saved transcript segments; cannot recut")
 
-        bitrate, compression_level = common.resolve_audio_encode_settings()
-        audio_output = db.resolve_audio_output(slug, podcast=podcast_row)
-        if (db.get_setting('audio_normalize_enabled') or 'false').lower() == 'true':
-            audio_output['mp3_stream_copy_enabled'] = False
-        local_audio_processor = AudioProcessor(
-            bitrate=bitrate, compression_level=compression_level, **audio_output)
+        output_settings, normalize_enabled = common.resolve_output_settings(slug, podcast_row)
+        drop_db = (resolve_cut_edge_pause_drop_db(db) if cut_edge_pause_drop_db is None
+                   else cut_edge_pause_drop_db)
+        crossfade_s = (resolve_edge_crossfade_s(db, precise_cut_edges=precise_cut_edges)
+                       if edge_crossfade_s is None else edge_crossfade_s)
+        local_audio_processor = AudioProcessor(**output_settings, edge_crossfade_s=crossfade_s)
         original_duration = (local_audio_processor.get_audio_duration(work_path)
                              or (segments[-1]['end'] if segments else 0))
         min_cut_confidence = common.get_min_cut_confidence()
@@ -509,6 +525,7 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
             podcast_id=recut_podcast_id, segment_actions=segment_actions,
             corrections=corrections, episode_row=episode_data,
             podcast_row=podcast_row, hold_for_review=hold_for_review,
+            extra_markers=extra_markers,
         )
         # A user confirm cuts its own interval inside a reviewer reject.
         reject_spans = reject_barriers(reviewer_rejects, corrections[1])
@@ -519,6 +536,14 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
         ads_to_remove = keep_rules._stamp_and_carve_cuts(
             slug, episode_id, [ad for ad in ads_to_remove if id(ad) not in reject_ids],
             all_ads_with_validation, segment_actions, keep_ads)
+
+        ads_to_remove = cuts._snap_cut_edges_to_words(
+            slug, episode_id, ads_to_remove, all_ads_with_validation,
+            segments, work_path, original_duration,
+            silence_spans=(_stored_silence_spans(slug, episode_id)
+                           if precise_cut_edges else None),
+            drop_db=drop_db,
+            precise_cut_edges=precise_cut_edges)
 
         audio_logger.info(
             f"[{slug}:{episode_id}] Recut: {len(ads_to_remove)} ad(s) to remove "
@@ -543,6 +568,9 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
         if not result:
             raise Exception("FFMPEG processing failed during recut")
         processed_path, applied_cuts = result
+        processed_path = common.apply_loudness_leveling(
+            slug, episode_id, local_audio_processor, normalize_enabled,
+            processed_path, run_stats=run_stats, cancel_event=cancel_event)
 
         # Marker state and counts come from the render before anything is published.
         rendered_cuts = len(cuts._finalize_cut_state(
@@ -602,9 +630,12 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
         # A recut never runs detection, so it must not clear a degraded flag it
         # had no part in setting: forward the pre-recut row's flag when this
         # call has no run_stats of its own to carry it.
-        finalize_run_stats = run_stats
-        if finalize_run_stats is None and (episode_data or {}).get('detection_degraded'):
-            finalize_run_stats = {'detection_degraded': episode_data['detection_degraded']}
+        finalize_run_stats = dict(run_stats or {})
+        if not run_stats and (episode_data or {}).get('detection_degraded'):
+            finalize_run_stats['detection_degraded'] = episode_data['detection_degraded']
+        if 'original_size_bytes' not in finalize_run_stats:
+            common.record_file_size(finalize_run_stats, 'original_size_bytes', original_path)
+        common.record_file_size(finalize_run_stats, 'processed_size_bytes', final_path)
         finalize._finalize_episode(slug, episode_id, episode_title, podcast_name,
                            first_pass_count, verification_count=verification_count,
                            first_pass_count=first_pass_count,
@@ -619,7 +650,7 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
         common._publish_status('complete_job', slug, episode_id)
         return True
 
-    except ProcessingCancelled:
+    except (ProcessingCancelled, ProcessingHardTimeout):
         raise
     except Exception as e:
         if markers_saved:
@@ -631,8 +662,9 @@ def _recut_episode(slug, episode_id, episode_title, podcast_name,
             audio_logger.exception(f"[{slug}:{episode_id}] Recut failed: {e}")
         return False
     finally:
-        if work_path and os.path.exists(work_path):
-            try:
-                os.unlink(work_path)
-            except OSError:
-                pass
+        for leftover in (work_path, processed_path):
+            if leftover and os.path.exists(leftover):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass

@@ -33,11 +33,11 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Ad chapter** - A chapter MinusPod adds for a segment it left in the audio (kept by category action, or waiting for review) so a chapter-aware player can skip it. [Podcasting 2.0 > Ad chapters](podcasting-2.0.md#ad-chapters)
 
-**Ad Review** - The Patterns page tab that lists every detection across all feeds so you can confirm or reject them in one place, with a play button for the flagged audio. [Web Interface > Ad Review tab](web-interface.md#ad-review-tab)
+**Ad Review** - The Patterns page tab that lists every detection across all feeds. You can confirm or reject them in one place, and each has a play button for the flagged audio. [Web Interface > Ad Review tab](web-interface.md#ad-review-tab)
 
-**Ad Reviewer** - An optional second LLM that double-checks each planned cut before it happens and can confirm, adjust, reject, or resurrect a detection. Off by default. It needs an LLM provider; System One and TypeSafe are not supported for it. [Configuration > Ad Reviewer](configuration.md#ad-reviewer)
+**Ad Reviewer** - A second LLM stage that double-checks each planned cut and can confirm, adjust, reject, or resurrect a detection. On by default for new installs (upgraded installs keep their setting). It needs an LLM provider; System One and TypeSafe are not supported. [Configuration > Ad Reviewer](configuration.md#ad-reviewer)
 
-**Addressing mode** - How the LLM names an ad's position: `timestamps` (it invents start and end times) or `segment_ids` (it names numbered transcript lines that MinusPod maps to exact times). The Ad addressing mode setting is experimental and `random` draws one per run. Each LLM-detected marker records the mode it was detected under (`addressing_mode`) and the model's raw bounds (`llm_start`, `llm_end`). The stats API compares reviewer verdicts, correction rates and snap distance per mode. [Configuration > Ad Addressing Mode](configuration.md#ad-addressing-mode)
+**Addressing mode** - How the LLM names an ad's position: `timestamps` (it invents start and end times) or `segment_ids` (it names numbered transcript lines that MinusPod maps to exact times). The Ad addressing mode setting is experimental and `random` draws one per run. Each LLM-detected marker records its mode (`addressing_mode`) and the model's raw bounds (`llm_start`, `llm_end`). The stats API compares reviewer verdicts, correction rates and snap distance per mode. [Configuration > Ad Addressing Mode](configuration.md#ad-addressing-mode)
 
 **Ads cut by AdSieve patterns (AdSieve)** - The Stats tile counting ads that an AdSieve pattern matched and that were cut. Each cut is logged once with the pattern's source as it was then, so a later sync or removal does not change the count. [AdSieve (Beta) > Statistics](adsieve.md#statistics)
 
@@ -49,7 +49,7 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **API token** - A long-lived `Authorization: Bearer mp_...` credential for scripts, created under Settings > Data and security > Security. It needs no CSRF header and has less authority than a session. [API & Webhooks > API tokens](api-and-webhooks.md#api-tokens)
 
-**Archive mode** - A per-feed retention setting that keeps every processed episode indefinitely, ignoring the global retention window and the "Clear all processed audio" action. Set it on shows you never want swept, such as ones that have stopped publishing. [Configuration > Per-feed retention](configuration.md#per-feed-retention)
+**Archive mode** - A per-feed retention setting that keeps every processed episode indefinitely, ignoring the global retention window and the Reset all episodes action. Suits shows you never want swept, such as ones that stopped publishing. [Configuration > Per-feed retention](configuration.md#per-feed-retention)
 
 **Audio analysis** - A pre-detection pass over the audio itself (volume shifts, transitions, silence) whose signals feed the detector and validator. [How It Works > Audio Analysis](how-it-works.md#audio-analysis)
 
@@ -57,11 +57,13 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Audio fingerprint** - A Chromaprint signature of a known ad, stored on a pattern next to its text. MinusPod matches it against new episodes by sound alone, with no transcript or LLM call, and measures where the ad starts and ends. It can be turned off, edited, played or deleted per pattern. [How It Works > Audio fingerprints](how-it-works.md#audio-fingerprints)
 
+**Audiobookshelf sync** - An option that sends new episodes to an Audiobookshelf podcast library as they finish processing. One way, off by default. [Audiobookshelf Sync](audiobookshelf-sync.md)
+
 **Authenticated feeds** - An optional key appended to feed URLs so only clients holding it can pull your processed feeds. [Security > Authenticated feeds](security-and-storage.md#authenticated-feeds-optional)
 
 ## C
 
-**Cache hit rate** - Share of input tokens served from the prompt cache, computed as cache reads over input tokens. Shown on the Stats page per model, per run and per contributing call, with the raw read, write and input counts on hover. [Web Interface > LLM cost ledger](web-interface.md#llm-cost-ledger)
+**Cache hit rate** - Share of input tokens served from the prompt cache, computed as cache reads over input tokens. Shown on the Stats page per model, run and call; raw counts appear on hover. [Web Interface > LLM cost ledger](web-interface.md#llm-cost-ledger)
 
 **Captions as transcript** - Using the video's own caption track as the episode transcript instead of running Whisper. Creator captions win over auto-generated ones, in the feed's language, and a global setting plus a per-feed override turn it on or off. [YouTube Feeds > Transcripts and chapters](youtube-feeds.md#transcripts-and-chapters)
 
@@ -89,7 +91,7 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Coverage (audio fingerprint)** - The share of a stored fingerprint that was found in an episode, counting only points that carry information (silence and constant tones do not count). A match needs at least the minimum coverage setting. [Configuration > Audio fingerprinting](configuration.md#audio-fingerprinting)
 
-**Cover art badge** - The small mark MinusPod adds to a feed's artwork so you can tell the processed feed apart from the original in a podcast app. [Configuration > Cover art badge](configuration.md#cover-art-badge)
+**Cover art badge** - The small mark MinusPod adds to a feed's artwork so you can tell the processed feed apart from the original in a podcast app. Pass-through feeds get a grayscale version. [Configuration > Cover art badge](configuration.md#cover-art-badge)
 
 **Cross-fetch differential** - Downloading an episode twice and comparing the copies; audio that differs between fetches was inserted by an ad server, not part of the show. Runs automatically on feeds that look DAI-served. [How It Works > Cross-Fetch Differential](how-it-works.md#cross-fetch-differential)
 
@@ -97,11 +99,13 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Cue-only** - The experimental per-feed Processing mode that cuts from cue pairs and previously learned ad patterns, with no LLM reading the transcript. Requires an enabled ad-break-start and an enabled ad-break-end template on the feed. [Audio Cue Detection > Cue-only preset](audio-cues.md#cue-only-preset)
 
-**Cue pair** - Two bracketing template cues, an ad-break-start and an ad-break-end, that propose an ad span without reading the transcript. Each cue is included in the cut unless its removal option is off. Cutting from cue pairs is experimental and off by default. [Audio Cue Detection > Ad cutting](audio-cues.md#ad-cutting)
+**Cue pair** - Two bracketing template cues, an ad-break-start and an ad-break-end, that propose an ad span without the transcript. Each cue is included in the cut unless its removal option is off. Experimental, off by default. [Audio Cue Detection > Ad cutting](audio-cues.md#ad-cutting)
+
+**Cut share limit** - The largest share of an episode that cuts with no supporting evidence may remove together, 50 percent by default. Past it, those cuts are held for review instead of cut. So a wrong-language transcript or a weak model cannot cut away too much of an episode. 0 turns it off. [Configuration > Cut share limit](configuration.md#cut-share-limit)
 
 ## D
 
-**DAI (dynamic ad insertion)** - Ads spliced into the audio by the publisher's server at download time, so every download can carry a different ad load. This is why the same episode can be 46 minutes one fetch and 55 the next. [How It Works > Cross-Fetch Differential](how-it-works.md#cross-fetch-differential)
+**DAI (dynamic ad insertion)** - Ads spliced into the audio by the publisher's server at download time, so every download can carry a different ad load. The same episode can run 46 minutes on one fetch and 55 on the next. [How It Works > Cross-Fetch Differential](how-it-works.md#cross-fetch-differential)
 
 **Defined pattern** - A user-created or AdSieve ad pattern. Its match always cuts the matched segment, overriding whatever action the segment's category resolves to. An auto-learned pattern is not defined and still respects segment actions. [How It Works > Pattern Learning](how-it-works.md#pattern-learning)
 
@@ -111,11 +115,11 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Detections Not Cut** - The episode page section listing regions the detector flagged but left in the audio: rejected by validation, below the confidence threshold, or vetoed by the reviewer. [How It Works > Post-Detection Validation](how-it-works.md#post-detection-validation)
 
-**Deferred** - An episode parked because the LLM or transcription endpoint was unreachable. It retries automatically when the endpoint comes back instead of burning through its retry budget. [Configuration > Offline Queue](configuration.md#offline-queue)
+**Deferred** - An episode parked because the LLM or transcription endpoint was unreachable. It retries automatically when the endpoint comes back, so the outage does not use up its retry budget. [Configuration > Offline Queue](configuration.md#offline-queue)
 
 **Downvote (AdSieve)** - The vote on an AdSieve pattern that turns it off on this instance, keeps it off across syncs and asks for a reason. Pressing the active downvote undoes it. Needs Receive and contribute. [AdSieve (Beta) > Voting](adsieve.md#voting)
 
-**Downvote reason (AdSieve)** - The reason a downvote asks for: It flags content that is not an ad, Wrong sponsor, Not an ad, The text has other content mixed in, or Something else. The Stats page counts them. [AdSieve (Beta) > Voting](adsieve.md#voting)
+**Downvote reason (AdSieve)** - The reason a downvote asks for. The options are "It flags content that is not an ad", "Wrong sponsor", "Not an ad", "The text has other content mixed in" and "Something else". The Stats page counts them. [AdSieve (Beta) > Voting](adsieve.md#voting)
 
 **Duplicate (AdSieve)** - A pattern whose text is 95 percent or more like one AdSieve already has. Sharing it counts as an upvote instead of a submission. [AdSieve (Beta) > Submitting your own patterns](adsieve.md#submitting-your-own-patterns)
 
@@ -129,9 +133,9 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Download User-Agent override** - A per-feed download identifier in Feed settings > Advanced. Blank inherits the global string; cross-fetch still uses a different podcast client. [Configuration > Outbound Requests](configuration.md#outbound-requests)
 
-**Description chapter trim** - A per-feed rule that cuts a span regardless of detection. The span starts at a description timestamp line or a chapter (published or generated) whose title matches a pattern. It runs to the end of the episode (from the first match) or, for every match, to the next chapter. Matching generated chapters queue one recut. [Configuration > Chapter trim](configuration.md#chapter-trim)
+**Description chapter trim** - A per-feed rule that cuts a span regardless of detection. The span starts at a description timestamp line or at a chapter (published or generated) whose title matches a pattern. The span runs to the end of the episode (from the first match) or, for every match, to the next chapter. Matching generated chapters queue one recut. [Configuration > Chapter trim](configuration.md#chapter-trim)
 
-**Dry-run import plan** - The preview a bulk archive-import scan returns before anything is written: every file matched to an episode, every rejected file with a reason, and the publish date each episode would get. Committing re-checks the same files and refuses if anything changed underneath the plan. [Local Feeds > Scan, then commit](local-feeds.md#scan-then-commit)
+**Dry-run import plan** - The preview a bulk archive-import scan returns before anything is written. It shows every file matched to an episode, every rejected file with a reason, and the publish date each episode would get. Committing refuses if any file changed since the plan. [Local Feeds > Scan, then commit](local-feeds.md#scan-then-commit)
 
 ## E
 
@@ -139,15 +143,15 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Enclosure length** - The audio file size in bytes declared in an RSS item. MinusPod uses the processed file size after cutting and the publisher's declared size for unprocessed audio. [Podcasting 2.0 > Regenerated for the processed audio](podcasting-2.0.md#regenerated-for-the-processed-audio)
 
-**Episode statuses** - *Discovered* (seen in the feed, not processed), *Pending* (queued), *Processing* (running now), *Completed* (processed and in your feed), *Failed* (will retry), *Permanently failed* (out of retries), *Deferred* (waiting on an offline endpoint). [How It Works > Processing Queue](how-it-works.md#processing-queue)
+**Episode statuses** - *Discovered* (seen in the feed, not processed). An episode that was processed before and lost its audio to retention or Delete is also Discovered and carries an "Audio removed" chip. The other statuses are *Pending* (queued), *Processing* (running now), *Completed* (processed and in your feed), *Failed* (will retry), *Permanently failed* (out of retries), *Deferred* (waiting on an offline endpoint). [How It Works > Processing Queue](how-it-works.md#processing-queue)
 
 ## F
 
 **Extra yt-dlp arguments** - A YouTube setting whose text is split like a shell command and added before MinusPod's own options on every yt-dlp call. Options that run programs, move files, read local files, change the JSON output or update the binary are rejected. [YouTube Feeds > yt-dlp](youtube-feeds.md#yt-dlp)
 
-**Feed problems** - The System health list of feeds whose refresh failed 3 times in a row, with a plain reason, the last success, the next retry and a Refresh now button. [Configuration > Feed Refresh and Podping](configuration.md#feed-refresh-and-podping)
+**Feed problems** - The System health list of feeds whose refresh failed 3 times in a row. Each row shows a plain reason, the last success, the next retry and a Refresh now button. [Configuration > Feed Refresh and Podping](configuration.md#feed-refresh-and-podping)
 
-**Failover** - A standby LLM provider or transcriber that takes over a target (Provider A, Provider B, or the active transcriber) when it is unreachable, times out, or rejects the key, model, or billing. Switches back after enough consecutive healthy health-probe checks for an automatic switch, or on manual cancel for one triggered by hand. [Failover](failover.md)
+**Failover** - A standby LLM provider or transcriber that takes over a target (Provider A, Provider B, or the active transcriber). The switch happens when that target is unreachable, times out, or rejects the key, model, or billing. An automatic switch reverts after enough consecutive healthy health-probe checks; a manual one reverts on cancel. [Failover](failover.md)
 
 **False-positive text** - Transcript text stored from a confirmed "Mark as Not Ad" correction, matched against future episodes of the same podcast to suppress similar text automatically. [How It Works > Pattern Learning](how-it-works.md#pattern-learning)
 
@@ -159,11 +163,15 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **First pass (Pass 1)** - The main detection run over the freshly transcribed episode: patterns, cross-fetch, and the LLM reading the transcript in windows. [How It Works](how-it-works.md#how-it-works)
 
-**Full sync (AdSieve)** - A sync that reads the whole catalog and removes patterns the server no longer lists. The first sync, a category, language or server URL change, Remove all and a stale position each cause one. It skips removals that would delete more than half of your unprotected AdSieve patterns. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
+**Full check (gPodder sync)** - The comparison of every feed MinusPod serves with what it has pushed. It runs every set number of hours even when no change was recorded. A value of 0 turns it off. [gPodder Sync > When it runs](gpodder-sync.md#when-it-runs)
+
+**Full sync (AdSieve)** - A sync that reads the whole catalog and removes patterns the server no longer lists. The first sync, a category, language or server URL change, Remove all and a stale position each cause one. A full sync skips removals that would delete more than half of your unprotected AdSieve patterns. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
 
 ## G
 
 **Geo lookup** - An off-by-default option that sends public client IPs from download history to the ipwho.is service over HTTPS to show a city, region and country. Private and shared-address-space IPs are never sent. [Download History > Privacy](download-history.md#privacy)
+
+**gPodder sync** - An option that pushes the feed URLs MinusPod serves to a gPodder server (oPodSync, gpodder.net or Podfetch) as subscriptions. Podcast apps that sync with that server then pick them up. One way, off by default. [gPodder Sync](gpodder-sync.md)
 
 ## H
 
@@ -173,19 +181,19 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Held remainder** - The part of a larger detection that stays held for review after a piece of it was cut or released. It inherits the original's reviewer proposal, which is dropped or clamped when it no longer overlaps the remainder. [Web Interface > Held for Review](web-interface.md#held-for-review)
 
-**Hide private episodes** - A YouTube setting that drops playlist entries yt-dlp cannot see, such as private or deleted ones, instead of listing them as episodes that cannot be downloaded. On by default, with a per-feed override. Turn it off when the cookies file belongs to an account that can watch them. [YouTube Feeds > Private and deleted episodes](youtube-feeds.md#private-and-deleted-episodes)
+**Hide private episodes** - A YouTube setting that drops playlist entries yt-dlp cannot see (private or deleted ones) instead of listing them as undownloadable episodes. On by default, with a per-feed override; turn it off when the cookies file belongs to an account that can watch them. [YouTube Feeds > Private and deleted episodes](youtube-feeds.md#private-and-deleted-episodes)
 
-**Hold (queue)** - Any reason the queue is waiting rather than working: a rate-limit pause that stops new claims outright, or an offline-queue wait that parks specific episodes while the rest keep processing. The status bar names which one is in effect, and `GET /api/v1/status` reports it in a `hold` block. A closed [processing schedule](configuration.md#processing-schedule) window also holds the queue, reported in `processingSchedule`. [Configuration > Rate-Limit Hold](configuration.md#rate-limit-hold)
+**Hold (queue)** - Any reason the queue is waiting rather than working. A rate-limit pause stops new claims outright; an offline-queue wait parks specific episodes while the rest keep processing. The status bar names which one applies, and `GET /api/v1/status` reports it in a `hold` block. A closed [processing schedule](configuration.md#processing-schedule) window also holds the queue (`processingSchedule`). [Configuration > Rate-Limit Hold](configuration.md#rate-limit-hold)
 
 ## I
 
-**Import directory** - The user-managed folder for a local feed's archive import, `<data>/import/<slug>/`. You place audio and sidecar files there yourself. On a successful commit MinusPod moves the audio out and deletes that episode's sidecars, leaving a rejected or errored file's sidecars in place to fix and re-scan. [Local Feeds > Bulk import](local-feeds.md#bulk-import)
+**Import directory** - The user-managed folder for a local feed's archive import, `<data>/import/<slug>/`. You place audio and sidecar files there. A successful commit moves the audio out and deletes that episode's sidecars. A rejected or errored file's sidecars stay for you to fix and re-scan. [Local Feeds > Bulk import](local-feeds.md#bulk-import)
 
 ## J
 
 **Instance ID (AdSieve)** - The random private ID an instance uses to vote and submit to AdSieve. It is stored encrypted, shown on demand to a signed-in session, and the server keeps only a hash of it. [AdSieve (Beta) > The instance ID](adsieve.md#the-instance-id)
 
-**JIT blocked user agent** - An entry in Settings > Data and security > Security > Agents that skip processing. A client whose User-Agent matches is redirected to the original audio when it asks for an episode MinusPod has not processed yet, instead of starting a run. Download history's Block action adds `^` plus the client's first product token. [Configuration > Blocked user agents](configuration.md#blocked-user-agents-for-just-in-time-processing)
+**JIT blocked user agent** - An entry in Settings > Data and security > Security > Agents that skip processing. A client whose User-Agent matches is redirected to the original audio for an unprocessed episode instead of starting a run. Download history's Block action adds `^` plus the client's first product token. [Configuration > Blocked user agents](configuration.md#blocked-user-agents-for-just-in-time-processing)
 
 ## K
 
@@ -193,15 +201,17 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 ## L
 
+**Light lane** - The admission lane for pass-through runs and standalone recuts, which need no transcription or AI call. It runs one job at a time and never waits behind, or holds up, a full job. [How It Works > Processing Queue](how-it-works.md#processing-queue)
+
 **LLM fallback** - On a YouTube feed, running the normal LLM pipeline when SponsorBlock has no marks after the last probe. On by default, with a per-feed override. [YouTube Feeds > How processing works](youtube-feeds.md#how-processing-works)
 
-**LLM window cap** - The longest single ad the LLM may report within one detection window; a longer one is discarded. The global Longest single LLM detection setting defaults to 7 minutes (60 to 900 s), and a feed's max ad duration cap or reject override raises it for that feed. Also called the longest single LLM detection. [Configuration > Longest single LLM detection](configuration.md#longest-single-llm-detection)
+**LLM window cap** - The longest single ad the LLM may report within one detection window; a longer one is discarded. The global Longest single LLM detection setting (also the name of this cap) defaults to 7 minutes (60 to 900 s). A feed's max ad duration cap or reject override raises it for that feed. [Configuration > Longest single LLM detection](configuration.md#longest-single-llm-detection)
 
-**Local feed** - A podcast feed MinusPod builds and serves from your own audio files, with no upstream RSS feed behind it. Episodes still run through the same ad-removal pipeline; MinusPod is the publisher rather than a proxy. Patterns from a local feed are not shared with AdSieve. [Local Feeds](local-feeds.md)
+**Local feed** - A podcast feed MinusPod builds and serves from your own audio files, with no upstream RSS feed behind it. Episodes run through the same ad-removal pipeline. Patterns from a local feed are not shared with AdSieve. [Local Feeds](local-feeds.md)
 
 **Long-form playlist** - The channel uploads list without Shorts that a YouTube channel feed reads by default. Turn on Shorts for the feed to read the full list. [YouTube Feeds > Shorts and duration filters](youtube-feeds.md#shorts-and-duration-filters)
 
-**Low ad yield** - The amber episode badge shown when a run removed far less ad time than the feed's recent average and also under 35 percent of the low end of its recent episodes. A feed that mixes long and short ad loads therefore does not flag its ordinary short episodes. Usually a lightly filled DAI download, occasionally a missed ad worth a look. [Web Interface > Processing stats](web-interface.md#processing-stats)
+**Low ad yield** - The amber episode badge shown when a run removed far less ad time than the feed's recent average. The run must also have removed under 35 percent of the low end of its recent episodes. Usually a lightly filled DAI download, occasionally a missed ad. [Web Interface > Processing stats](web-interface.md#processing-stats)
 
 ## M
 
@@ -211,7 +221,7 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Mark action** - A segment action that leaves the audio intact and publishes a skippable chapter when chapters are enabled. Keep leaves the audio intact without an ad chapter. [Podcasting 2.0 > Ad chapters](podcasting-2.0.md#ad-chapters)
 
-**Not this ad (audio match)** - The button on a row in a pattern's Recent matches that sends a reject correction for that episode and marks the match. A rejected match no longer counts toward the pattern's matches or mean similarity, and it stays in the history. [How It Works > Audio fingerprints](how-it-works.md#audio-fingerprints)
+**Not this ad (audio match)** - The button on a row in a pattern's Recent matches that sends a reject correction for that episode and marks the match. A rejected match stays in the history but no longer counts toward the pattern's matches or mean similarity. [How It Works > Audio fingerprints](how-it-works.md#audio-fingerprints)
 
 **Multi-span Mark ad** - Selecting several transcript spans under one sponsor and saving each as a separate missed-ad correction. Each span must pass the minimum text length before saving starts. [Web Interface > Adding a New Ad](web-interface.md#adding-a-new-ad)
 
@@ -229,13 +239,15 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 ## O
 
-**Offline queue** - An opt-in hold that parks an episode when the LLM provider or Whisper endpoint is unreachable, probes the service every few minutes, and re-queues the episode once it answers. It does not stop the queue: everything not waiting on that service keeps processing. [Configuration > Offline Queue](configuration.md#offline-queue)
+**Offline queue** - An opt-in hold that parks an episode when the LLM provider or Whisper endpoint is unreachable. It probes the service every few minutes and re-queues the episode once it answers. It does not stop the queue. Everything not waiting on that service keeps processing. [Configuration > Offline Queue](configuration.md#offline-queue)
+
+**One-line pattern match** - A text pattern match that found only an ad's opening or closing line, so the span is only that line. When it is too short to cut, it is held as "Unverified pattern bounds" and the Ad Reviewer looks for the other end. The marker carries `pattern_open_edge` (`start` or `end`) for the end not yet placed. [How It Works > Held for Review](how-it-works.md#held-for-review)
 
 **OPML** - A portable list of podcast subscriptions. Export all or selected feeds using their original URLs or MinusPod's ad-free URLs, then import the file into another podcast app. [Web Interface > OPML export](web-interface.md#opml-export)
 
-**Opening window exclusion** - A global or per-feed number of seconds at the start of an episode during which ad markers are ignored, so a show's opening cue is not cut as an ad. [Configuration > Detection Tuning](configuration.md#opening-window-exclusion)
+**Opening window exclusion** - A global or per-feed number of seconds at the start of an episode during which ad markers are ignored. This keeps a show's opening cue from being cut as an ad. [Configuration > Detection Tuning](configuration.md#opening-window-exclusion)
 
-**Outbound Requests** - The settings section holding the two User-Agent strings MinusPod sends: one for audio, artwork, and chapters, one for RSS. Editable so a host that starts refusing ours can be worked around without a new release. [Configuration > Outbound Requests](configuration.md#outbound-requests)
+**Outbound Requests** - The settings section holding the two User-Agent strings MinusPod sends: one for audio, artwork, and chapters, one for RSS. Editable, so a host that starts refusing ours needs no new release. [Configuration > Outbound Requests](configuration.md#outbound-requests)
 
 ## P
 
@@ -245,29 +257,33 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Probe window** - The SponsorBlock lookups made right after a YouTube video is discovered: a set number of attempts at a set interval, after the processing delay. [YouTube Feeds > How processing works](youtube-feeds.md#how-processing-works)
 
-**Prompt caching** - Reusing a static prompt prefix across LLM calls. MinusPod requests a 5-minute cache for Anthropic system prompts and records cache reads and writes inside input-token usage for every provider. Cached input on OpenAI-compatible and OpenRouter calls bills at the model's cache read rate when one is known. [LLM Providers > Prompt caching](llm-providers.md#prompt-caching)
+**Prompt caching** - Reusing a static prompt prefix across LLM calls. MinusPod requests a 5-minute cache for Anthropic system prompts and records cache reads and writes in input-token usage for every provider. Cached input on OpenAI-compatible and OpenRouter calls bills at the model's cache read rate when one is known. [LLM Providers > Prompt caching](llm-providers.md#prompt-caching)
 
-**Parakeet** - NVIDIA Parakeet TDT 0.6B v3, the recommended local transcription backend. It runs in-process through ONNX Runtime and is selected with `WHISPER_BACKEND=parakeet`. [Transcription > Parakeet](transcription.md#parakeet)
+**Parakeet** - NVIDIA Parakeet TDT 0.6B v3, the recommended local transcription backend. It runs through ONNX Runtime in the transcription helper process and is selected with `WHISPER_BACKEND=parakeet`. [Transcription > Parakeet](transcription.md#parakeet)
 
 **Partial detection** - An episode published from pattern and cross-fetch cuts alone after the AI detection pass failed. Shows an amber badge and a Re-run detection banner on the episode page; one automatic low-priority re-detect is also queued. [How It Works > Partial Detection](how-it-works.md#partial-detection)
 
-**Pass 1 detection (YouTube feeds)** - A per-feed switch that runs the LLM detector on a YouTube episode in addition to SponsorBlock, even when marks exist. Both sets of segments are cut. Without it, the LLM runs only on episodes with no marks, while learned patterns always run. Full reprocess and Re-detect ads force it for that run. [YouTube Feeds > What decides the cuts](youtube-feeds.md#what-decides-the-cuts)
+**Pass 1 detection (YouTube feeds)** - A per-feed switch that runs the LLM detector on a YouTube episode in addition to SponsorBlock, even when marks exist. Both sets of segments are cut. Without it, the LLM runs only on episodes with no marks, while learned patterns always run; Reprocess with AI and Re-detect ads force it for that run. [YouTube Feeds > What decides the cuts](youtube-feeds.md#what-decides-the-cuts)
 
-**Pass-through** - One of the five presets on the per-feed Processing mode select. It turns processing off entirely: episodes are downloaded and relayed with no transcription or ad removal, though the audio may be transcoded for serving. The feed URL stays the same, so switching to another mode resumes processing later without touching your podcast app. [Configuration > Pass-through mode](configuration.md#pass-through-mode)
+**Pass-through** - One of the five presets on the per-feed Processing mode select. It turns processing off entirely: episodes are downloaded and relayed with no transcription or ad removal, though the audio may be transcoded for serving. The feed URL stays the same when you switch modes. You can still process single episodes of a pass-through feed with Reprocess, Full reprocess or Re-detect ads. [Configuration > Pass-through mode](configuration.md#pass-through-mode)
 
-**Pass-through, per-episode** - A flag on a single episode that runs pass-through for that episode alone, even when its feed is in a different processing mode. Useful for one episode a host serves through dynamic ad insertion that should skip ad removal without opting the whole feed out of it.
+**Pass-through, per-episode** - A flag on a single episode that runs pass-through for that episode alone, even when its feed is in a different processing mode. Useful for one dynamically inserted episode that should skip ad removal while the rest of the feed keeps it.
 
 **Pattern** - Anything MinusPod has learned from confirmed ads and reapplies to new episodes: text patterns from transcripts and audio fingerprints. Patterns catch repeat ads without spending LLM tokens. [How It Works > Pattern Learning](how-it-works.md#pattern-learning)
 
-**Pattern Cleanup** - Reviews learned text patterns with an LLM and suggests trims, splits, sponsor corrections, category changes, and disabling unused or unreliable patterns. It supports scheduled and manual runs, with a separate provider and model choice. An optional switch also fixes new patterns automatically. [Pattern Cleanup](pattern-cleanup.md)
+**Pattern Cleanup** - Reviews learned text patterns with an LLM and suggests trims, splits, sponsor corrections, category changes, and disabling unused or unreliable patterns. Runs can be scheduled or manual, and it has its own provider and model choice. An optional switch also fixes new patterns automatically. [Pattern Cleanup](pattern-cleanup.md)
 
-**Podping** - An opt-in listener that watches the Hive blockchain for publish notifications and refreshes a matching feed immediately. Its RPC server list is editable in settings and through the API. System Health identifies the active RPC node, checks every fallback every five minutes, and can check them on demand. Scheduled feed polling continues either way. [Podcasting 2.0 > Podping](podcasting-2.0.md#podping)
+**Podping** - An opt-in listener that watches the Hive blockchain for publish notifications and refreshes a matching feed immediately. The RPC server list is editable in settings and through the API; System Health shows the active node and checks every fallback every five minutes or on demand. Scheduled polling continues either way. [Podcasting 2.0 > Podping](podcasting-2.0.md#podping)
+
+**Precise cut edges** - A global setting (`preciseCutEdges`) that moves each cut edge up to 1.5 seconds into the nearest pause, so no cut splits a word. Edges you confirmed, edges the reviewer locked, cue cuts and fingerprint match edges stay where they are. See also Silence snap. [Configuration > Precise cut edges](configuration.md#precise-cut-edges)
 
 **Preparing stage** - The first stage a job shows in the status bar, before any download or transcription starts. A run that reuses a retained original, such as a local-feed reprocess or re-detect, stays in Preparing and never shows Downloading. [How It Works](how-it-works.md)
 
-**Processing mode** - The per-feed preset, one select in Feed Settings, that decides what the pipeline does with each episode: standard, keep content only, skip ad detection, pass-through, or cue-only. [Episode Processing Workflows > Processing modes](workflows.md#processing-modes)
+**Processing mode** - The per-feed preset, one select in Feed Settings, that decides what the pipeline does with each episode: standard, keep content only, skip ad detection, pass-through, or cue-only. Each processed episode records the mode it ran in as `processedMode`. [Episode Processing Workflows > Processing modes](workflows.md#processing-modes)
 
 **Processing queue** - The Queue page shows active jobs and the full waiting list, with controls for queue behavior and priority. [How It Works > Processing Queue](how-it-works.md#processing-queue)
+
+**Processing summary** - An optional paragraph ending a served episode description, with a cut line such as `3 ads removed (4:12)` and a mode line such as `Mode: Standard`. Off by default, with a per-feed override. [Podcasting 2.0 > Processing summary in episode descriptions](podcasting-2.0.md#processing-summary-in-episode-descriptions)
 
 **Processing schedule** - An opt-in weekly window, set in Queue > Queue Control, that limits when new runs start. Outside it episodes wait in the queue and the idle local transcription model is unloaded; runs already started finish. [Configuration > Processing Schedule](configuration.md#processing-schedule)
 
@@ -279,15 +295,17 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Published (AdSieve)** - The submission result for a pattern that is now in AdSieve. The server calls it created. [AdSieve (Beta) > Submitting your own patterns](adsieve.md#submitting-your-own-patterns)
 
+**Publisher transcript and chapters** - The transcript and chapters a show links on its RSS item. Pass-through imports them. A Skip ad detection feed uses them instead of Whisper and the chapter model when Use publisher transcript and chapters is on. [How It Works > Skip Ad Detection](how-it-works.md#skip-ad-detection)
+
 ## Q
 
-**Queued** - An episode with an actual row in the processing queue, waiting its turn. Not every *pending* episode is queued: pending only means "not yet processed," while queued means work is scheduled to start. The episode API's `jobState` field reports this directly, rather than leaving callers to infer it from `status`. [How It Works > Processing Queue](how-it-works.md#processing-queue)
+**Queued** - An episode with a row in the processing queue, waiting its turn. A *pending* episode is only "not yet processed"; the episode API's `jobState` field reports queued state directly. [How It Works > Processing Queue](how-it-works.md#processing-queue)
 
 **Queue priority** - A per-feed High/Normal/Low processing-order preference, with automatic boosts for episodes published in the last 48 hours and for manual reprocesses. [Configuration > Queue priority](configuration.md#queue-priority)
 
 ## R
 
-**Rate limit hold (AdSieve)** - The pause that holds every queued vote and submission until the time the server gives, after the AdSieve server rate limits this instance. Syncs continue, and the status bar message can be dismissed without ending the hold. Not the LLM Rate-limit hold. [AdSieve (Beta) > The send queue and the rate limit](adsieve.md#the-send-queue-and-the-rate-limit)
+**Rate limit hold (AdSieve)** - The pause that holds every queued vote and submission until the time the server gives, after the AdSieve server rate limits this instance. Syncs continue. Dismissing the status bar message does not end the hold. Not the LLM Rate-limit hold. [AdSieve (Beta) > The send queue and the rate limit](adsieve.md#the-send-queue-and-the-rate-limit)
 
 **Ready (AdSieve)** - The Check readiness result for a pattern that can be shared as it is. Ready with warnings means it can be shared and lists points, such as short text, worth a look first. [AdSieve (Beta) > Submitting your own patterns](adsieve.md#submitting-your-own-patterns)
 
@@ -307,17 +325,19 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Reasoning budget / effort** - Controls for how much thinking an LLM does before answering. Older Anthropic models use a token budget; adaptive-only models use an effort level. [LLM Providers > Reasoning settings](llm-providers.md#reasoning-settings)
 
-**Rate-limit hold** - An opt-in hold that puts an episode back in the queue when the LLM provider answers a 429 carrying a reset time, and stops the queue claiming any work until that time passes. Unlike the offline queue it pauses everything, Play and Reprocess included. [Configuration > Rate-Limit Hold](configuration.md#rate-limit-hold)
+**Rate-limit hold** - An opt-in hold that puts an episode back in the queue when the LLM provider answers a 429 carrying a reset time. It stops the queue claiming any work until that time passes. Unlike the offline queue it pauses everything, Play and Reprocess included. [Configuration > Rate-Limit Hold](configuration.md#rate-limit-hold)
 
-**Recut** - Re-cutting the retained original audio using the current ad markers, with no download, transcription, or LLM involved. What "Approve & Recut" does. [How It Works > Reprocessing Modes](how-it-works.md#reprocessing-modes)
+**Recut** - Re-cutting the retained original audio using the current ad markers, with no download, transcription, or LLM involved. It runs from **Recut now**, **Confirm and recut**, **Apply recuts** and Recut audio in the Reprocess menu. [How It Works > Reprocessing Modes](how-it-works.md#reprocessing-modes)
 
-**Reprocess modes** - *Reprocess* (the default, learned patterns plus LLM), *Full reprocess* (LLM only, called Full Analysis in Configuration), *Re-detect ads* (reuse the saved transcript), and *Recut audio*. [Configuration > Reprocessing](configuration.md#reprocessing)
+**Reprocess modes** - *Reprocess* (the default, learned patterns plus LLM), *Full reprocess* (LLM only, called Full Analysis in Configuration, and Reprocess with AI on a YouTube feed with an LLM), *Re-detect ads* (reuse the saved transcript), and *Recut audio*. [Configuration > Reprocessing](configuration.md#reprocessing)
+
+**Reprocess with AI** - The name of Full reprocess (API mode `full`) on a YouTube feed with an LLM configured. It runs AI detection once even when SponsorBlock marks exist, skips learned patterns for that run, and still cuts the marks. [YouTube Feeds > What decides the cuts](youtube-feeds.md#what-decides-the-cuts)
 
 **Remove cue with ad** - A cue-template option, on by default, that includes a matched ad-break cue in the cut. Programme cues remain protected. [Audio Cues > Remove cue with ad](audio-cues.md#remove-cue-with-ad)
 
 **Resurrected** - A detection the validator rejected that the Ad Reviewer overruled and put back in the cut list. [Configuration > Ad Reviewer](configuration.md#ad-reviewer)
 
-**Retention** - How long processed audio is kept before the episode resets to Discovered. The pre-cut original can have its own shorter window, and any feed can override the whole window on its own settings page. [Configuration > Per-feed retention](configuration.md#per-feed-retention)
+**Retention** - How long processed audio is kept before the episode resets to Discovered with an "Audio removed" chip. A podcast app that requests it gets it processed again. The pre-cut original can have its own shorter window, and any feed can override the whole window on its own settings page. [Configuration > Per-feed retention](configuration.md#per-feed-retention)
 
 **Retired pattern** - A pattern disabled after an approved cleanup suggestion because it has gone unused. Its record is retained and the approval can be undone if it has not been changed afterward. [Pattern Cleanup > Suggestion kinds](pattern-cleanup.md#suggestion-kinds)
 
@@ -325,11 +345,11 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 ## S
 
-**Search index journal** - The `search_index_changes` table that records every change to searchable content. The search index applies it every 6 hours (refresh) and is rebuilt in full weekly, so a new title or transcript can take up to 6 hours to appear in search. [Web Interface](web-interface.md#search-index)
+**Search index journal** - The `search_index_changes` table that records every change to searchable content. The search index applies it every 6 hours (refresh) and is rebuilt in full weekly. A new title or transcript can therefore take up to 6 hours to appear in search. [Web Interface](web-interface.md#search-index)
 
 **Second scan** - See Verification pass.
 
-**Seed sponsors** - Four toggles, one per LLM pass (detection, verification, reviewer, resurrect), that control whether that pass is handed the known-sponsor list. All on by default; turning one off lets that pass judge each candidate without a prior nudge from sponsors seen before. [Configuration > Seed sponsors](configuration.md#seed-sponsors)
+**Seed sponsors** - Four toggles, one per LLM pass (detection, verification, reviewer, resurrect), that control whether that pass is handed the known-sponsor list. All on by default. [Configuration > Seed sponsors](configuration.md#seed-sponsors)
 
 **Send queue (AdSieve)** - The persistent queue that holds votes and submissions until a background sender delivers them. It retries failures, holds everything during a server rate limit, and is rechecked against consent and the server before each send. [AdSieve (Beta) > The send queue](adsieve.md#the-send-queue-and-the-rate-limit)
 
@@ -337,39 +357,41 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Server URL (AdSieve)** - The address of the AdSieve server, set in Settings. It must use HTTPS except for localhost, and changing it asks you to confirm and downloads the patterns again. [AdSieve (Beta) > The server URL](adsieve.md#the-server-url)
 
-**Share (AdSieve)** - The button with the AdSieve icon and the word Share, named Share to AdSieve. In the Patterns header it opens the bulk flow and checks the patterns in the current list. On the Share tab it sends that one pattern. Nothing is sent until you confirm in the review step or press it on the Share tab. [AdSieve (Beta) > The Share button](adsieve.md#the-share-button)
+**Share (AdSieve)** - The Share to AdSieve button. In the Patterns header it opens the bulk flow and checks the patterns in the current list. On the Share tab it sends that one pattern. Nothing is sent until you confirm in the review step or press it on the Share tab. [AdSieve (Beta) > The Share button](adsieve.md#the-share-button)
 
 **Share of pattern matches (AdSieve)** - The Stats percentage of pattern-matched ads that an AdSieve pattern matched, out of ads cut by any pattern. [AdSieve (Beta) > Statistics](adsieve.md#statistics)
 
 **Share tab (AdSieve)** - The tab in a pattern's editor that checks that one pattern, shows exactly what would be sent and the tier, and has the Share button. It appears with Receive and contribute for your own patterns and AdSieve patterns you edited. [AdSieve (Beta) > Submitting your own patterns](adsieve.md#submitting-your-own-patterns)
 
-**Show lookup (AdSieve)** - A request for the show-tier patterns of one subscribed show, sent as a 4-character hash prefix of the show guid at each sync and when a show is added. The server calls it a hash prefix. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
+**Show lookup (AdSieve)** - A request for the show-tier patterns of one subscribed show. It is sent as a 4-character hash prefix of the show guid at each sync and when a show is added. The server calls it a hash prefix. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
 
-**Sidecar file** - An optional file next to an archive-import audio file, sharing its exact basename: a `.txt` description, a `.jpg`/`.jpeg`/`.png` cover, or a `.json` file overriding title, description, publish date, season, and episode. A JSON sidecar overrides everything else, including the filename's sNNeNN token. [Local Feeds > JSON sidecar](local-feeds.md#json-sidecar)
+**Sidecar file** - An optional file next to an archive-import audio file, sharing its exact basename. It is a `.txt` description, a `.jpg`/`.jpeg`/`.png` cover, or a `.json` file overriding title, description, publish date, season, and episode. A JSON sidecar overrides everything else, including the filename's sNNeNN token. [Local Feeds > JSON sidecar](local-feeds.md#json-sidecar)
 
 **Segment category** - What kind of content a detected marker spans: sponsor, cross-promo, self-promo, interaction, intro, outro, or recap. Each category resolves to an action (remove, beep, keep, or mark). [How It Works > Segment Categories](how-it-works.md#segment-categories)
 
 **Sharing tier (AdSieve)** - How widely a shared pattern reaches: show, network, ad platform or all. The readiness check names the tiers a pattern can use and the narrowest that fits, and the review step preselects the narrowest. [AdSieve (Beta) > Sharing tiers](adsieve.md#sharing-tiers)
 
-**Short ask** - A 2 to 40 second host ask (subscribe, rate, the host's own promotion) or sponsor thank-you that the model flags when Detect short host asks and sponsor thanks is on. It keeps its segment category and follows that category's action. [Configuration > Segment categories](configuration.md#segment-categories)
+**Short ask** - A 2 to 40 second host ask (subscribe, rate, the host's own promotion) or sponsor thank-you. The model flags it when Detect short host asks and sponsor thanks is on. It keeps its segment category and follows that category's action. [Configuration > Segment categories](configuration.md#segment-categories)
 
-**Silence snap** - Nudging a cut boundary to the nearest silence so the edit lands between words instead of inside one. [Audio Cues > Silence snap](audio-cues.md#silence-snap)
+**Silence snap** - Nudging a cut boundary to the nearest silence so the edit lands between words instead of inside one. See Precise cut edges for the global setting that goes further. [Audio Cues > Silence snap](audio-cues.md#silence-snap)
 
 **Skipped pattern (AdSieve)** - A pattern the server sent that this MinusPod cannot accept. It is counted and not retried until the server changes it or a MinusPod update changes the rules that refused it. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
 
 **Sliding windows** - Long transcripts are fed to the LLM in overlapping chunks so nothing is missed at chunk edges; the Windows column in Processing stats counts these. [How It Works > Sliding Window Processing](how-it-works.md#sliding-window-processing)
 
-**Source chip (AdSieve)** - The chip on every pattern that names where it came from: Local for one you made, Imported for one you imported, AdSieve for one from the server. The Source filter uses the same three. [AdSieve (Beta) > On the Patterns page](adsieve.md#on-the-patterns-page)
+**Source chip (AdSieve)** - The chip on every pattern that names its origin. The four are Local (you made it), Imported (you imported it), SponsorBlock (learned from SponsorBlock data, never shared to AdSieve) and AdSieve (from the server). The Source filter uses the same four. [AdSieve (Beta) > On the Patterns page](adsieve.md#on-the-patterns-page)
+
+**Speech-free gap** - A stretch of an episode with no speech, usually music, that the transcriber found empty when it re-decoded the audio without voice detection. One beside an ad is kept by default; the setting *Cut speech-free gaps next to ads* cuts it with the ad, and each feed can override it. A gap with sign-off or resume wording still extends the ad. [Configuration > VAD Gap Detector](configuration.md#vad-gap-detector-advanced)
 
 **Splice check** - The rule that holds a long cut for review unless the audio shows an edit point near its edges. Feeds whose ads are never joined into the audio can turn it off on their own settings page. [Configuration > Splice check](configuration.md#splice-check)
 
-**Splice evidence** - A mark in the audio where something was joined: a transition pair, an ad-break cue, a sharp volume step, or a detected splice event. Server-inserted and edited-in ads leave these; an ad spoken straight through in a single take does not. [How It Works > Held for Review](how-it-works.md#held-for-review)
+**Splice evidence** - A mark in the audio where something was joined: a transition pair, an ad-break cue, a sharp volume step, or a detected splice event. Server-inserted and edited-in ads leave these. An ad read in one take does not. [How It Works > Held for Review](how-it-works.md#held-for-review)
 
 **sNNeNN naming token** - The `s01e01`-style prefix a local feed's archive-import files must start with to be matched: case-insensitive, zero-padded to at least 2 digits for both season and episode. Mints the episode's id and is what sidecar files are matched against. [Local Feeds > Naming scheme](local-feeds.md#naming-scheme)
 
 **Submitted badge (AdSieve)** - The badge on a pattern you shared, Submitted or Submitted as a variant. A submitted pattern has no Share button, and the Share tab shows its state and when it was sent. [AdSieve (Beta) > On the Patterns page](adsieve.md#on-the-patterns-page)
 
-**Sync (AdSieve)** - The background download of AdSieve patterns, daily by default or weekly, at a random time chosen once for each instance. Sync now starts one at once, limited to 6 an hour. A failed sync retries after one hour, then at growing delays. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
+**Sync (AdSieve)** - The background download of AdSieve patterns, daily by default or weekly, at a random time chosen once per instance. Sync now starts one at once, limited to 6 an hour. A failed sync retries after one hour, then at growing delays. [AdSieve (Beta) > Receiving patterns](adsieve.md#receiving-patterns)
 
 **Sync history (AdSieve)** - The saved copies of your AdSieve patterns that MinusPod takes before a sync changes them, listed in Settings with a Restore button. [Configuration > AdSieve (Beta)](configuration.md#adsieve-beta)
 
@@ -381,19 +403,19 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Staging area** - The per-feed holding folder for a local feed's uploaded archive-import batch, `<data>/import-staging/<slug>/`. Unlike the import directory, MinusPod fully manages it: it is populated by the upload endpoint and cleared out as the import commits. [Local Feeds > Bulk import](local-feeds.md#bulk-import)
 
-**Subscriber feed / subscriber key** - A credential scoped to one podcast, labelled for a person or device and revocable on its own, in the form of a 16-character key ID, a dot and a 64-character secret. Download history shows the label of the key that fetched each row. Revoking one leaves the global key and other subscribers working. [Security > Authenticated feeds](security-and-storage.md#authenticated-feeds-optional)
+**Subscriber feed / subscriber key** - A credential scoped to one podcast, labelled for a person or device and revocable on its own. It is a 16-character key ID, a dot and a 64-character secret. Download history labels each row with the key that fetched it, and revoking one leaves the global key and other subscribers working. [Security > Authenticated feeds](security-and-storage.md#authenticated-feeds-optional)
 
-**System One** - A structured question protocol used by the native TypeSafe and System One-compatible providers. Detection, verification, and ad categorization are supported; the reviewer needs an LLM provider as of 2.103.1. Profiles are independent for each credential slot and provider type. Stats separate logical adapter calls from actual HTTP attempts. [System One](system-one.md)
+**System One** - A structured question protocol used by the native TypeSafe and System One-compatible providers. It supports detection, verification and ad categorization; the reviewer needs an LLM provider as of 2.103.1. Profiles are independent for each credential slot and provider type. [System One](system-one.md)
 
-**Synthesized publish date** - The publish date MinusPod assigns a local-feed episode when none was given explicitly: episodes are sorted by season and episode, the newest anchors at import time, and earlier ones step back a day each (or space evenly between two explicit dates). [Local Feeds > Publish dates](local-feeds.md#publish-dates)
+**Synthesized publish date** - The publish date MinusPod assigns a local-feed episode when none was given explicitly. Those episodes are sorted by season and episode. The newest of them anchors at import time, and earlier ones step back a day each (or space evenly between two explicit dates). [Local Feeds > Publish dates](local-feeds.md#publish-dates)
 
 **System One Tuneables** - The Settings section for independent native-provider tuning profiles. [System One > Independent tuning profiles](system-one.md#independent-tuning-profiles)
 
 ## T
 
-**Text pattern** - A learned chunk of ad transcript matched against new episodes by similarity. Deterministic: if the same ad copy appears, it hits. [How It Works > Pattern Learning](how-it-works.md#pattern-learning)
+**Text pattern** - A learned chunk of ad transcript matched against new episodes by similarity. Matching is deterministic: if the same ad copy appears, it hits. See One-line pattern match for a hit on only one end of an ad. [How It Works > Pattern Learning](how-it-works.md#pattern-learning)
 
-**Text recurrence hint** - An optional signal that flags transcript spans repeating near-verbatim across a show's last two or more episodes (intros, credits, boilerplate) and passes them to pass 1 detection as a hint. Off by default, and never enough by itself to cut anything. [Configuration > Text recurrence hints](configuration.md#text-recurrence-hints)
+**Text recurrence hint** - An optional signal that flags transcript spans repeating near-verbatim across a show's last two or more episodes (intros, credits, boilerplate). It passes them to pass 1 detection as a hint. Off by default, and never enough alone to cut anything. [Configuration > Text recurrence hints](configuration.md#text-recurrence-hints)
 
 **Time saved (AdSieve)** - The Stats total length of the ads cut by AdSieve patterns. [AdSieve (Beta) > Statistics](adsieve.md#statistics)
 
@@ -401,13 +423,15 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Top sponsors matched (AdSieve)** - The Stats list of the five sponsors AdSieve patterns matched most, from the log of cut ads. [AdSieve (Beta) > Statistics](adsieve.md#statistics)
 
-**Transcription fallback** - A YouTube setting that lets the configured transcription backend run for videos with no captions. Off by default: such videos are cut from SponsorBlock marks only, or wait for marks. A global setting plus a per-feed override. [YouTube Feeds > Transcripts and chapters](youtube-feeds.md#transcripts-and-chapters)
+**Transcription fallback** - A YouTube setting that lets the configured transcription backend run for videos with no captions. Off by default, so such videos are cut from SponsorBlock marks only, or wait for marks. A global setting plus a per-feed override. [YouTube Feeds > Transcripts and chapters](youtube-feeds.md#transcripts-and-chapters)
 
 **Transcript (VTT)** - The Podcasting 2.0 transcript MinusPod generates for the processed audio, with cut regions accounted for. [Podcasting 2.0](podcasting-2.0.md)
 
 **Transcript differential** - Comparing the locally transcribed audio with a publisher transcript to find speech absent from the publisher's copy. Gaps need corroboration before they can be cut. [Upstream Transcript Differential](transcript-differential.md)
 
 **Transcription backend** - The engine that turns audio into timed words: faster-whisper, Parakeet, or a remote OpenAI-compatible API. Chosen by `WHISPER_BACKEND` or in Settings > Transcription. [Transcription](transcription.md)
+
+**Transcription helper** - The separate process, `python -m transcribe_helper`, that holds the local transcription model and decodes. It exits when the idle model unloads. [Transcription > The transcription helper process](transcription.md#the-transcription-helper-process)
 
 ## U
 
@@ -425,7 +449,7 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Variant (AdSieve)** - A pattern close to an existing AdSieve pattern, 75 percent or more alike, that is sent as a variant of it instead of a new pattern. An edited AdSieve pattern also goes as a variant of its original. [AdSieve (Beta) > Submitting your own patterns](adsieve.md#submitting-your-own-patterns)
 
-**Verification conflict** - A second-pass finding that lands on a span the first pass deliberately kept. Your segment-action map wins, so the audio is left alone, but the finding holds for review under hold reason `verification_kept_conflict` rather than being discarded. [How It Works > Verification Pass](how-it-works.md#verification-pass)
+**Verification conflict** - A second-pass finding that lands on a span the first pass deliberately kept. Your segment-action map wins, so the audio is left alone, but the finding is dropped. Only episodes processed under an earlier rule show it as a hold, under reason `verification_kept_conflict`. [How It Works > Verification Pass](how-it-works.md#verification-pass)
 
 **Verification miss** - A standalone pass-2 detection (an ad the verification pass found but the first pass missed) that overlaps no pass-1 marker. Above a confidence floor it holds for review, or cuts automatically when autocut is enabled; below the floor it is dropped and logged rather than surfacing silently. [Configuration > Detection Tuning](configuration.md#detection-tuning)
 
@@ -435,7 +459,9 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 ## W
 
-**Waiting for review (pattern)** - The state of a newly learned pattern queued for its automatic Pattern Cleanup review. It is left out of text and audio matching, scope promotion and AdSieve sharing until the review has run, for at most 24 hours. A badge on the Patterns page shows it. [Pattern Cleanup > Fix new patterns automatically](pattern-cleanup.md#fix-new-patterns-automatically)
+**Wait after a change (gPodder sync)** - The quiet time, 30 seconds by default, between the last feed change and the upload, so a bulk import is one upload. Range 0 to 600. [gPodder Sync > When it runs](gpodder-sync.md#when-it-runs)
+
+**Waiting for review (pattern)** - The state of a newly learned pattern queued for its automatic Pattern Cleanup review, shown by a badge on the Patterns page. It is left out of text and audio matching, scope promotion and AdSieve sharing until the review has run, for at most 24 hours. [Pattern Cleanup > Fix new patterns automatically](pattern-cleanup.md#fix-new-patterns-automatically)
 
 **Watch window** - The days after a YouTube video is published during which MinusPod keeps checking SponsorBlock, queues the episode when marks appear, and recuts it when the marks change. The watch ceiling ends it. [YouTube Feeds > How processing works](youtube-feeds.md#how-processing-works)
 
@@ -447,14 +473,14 @@ Terms the app uses, in plain words, each linked to the docs that cover it. If a 
 
 **Webhook events** - Notifications MinusPod can send about episodes, feeds, the queue, services, and failover. Each can also go out by email. [API & Webhooks > Events](api-and-webhooks.md#events)
 
-**Webhook template fallback** - If a custom payload template cannot render for an event, MinusPod uses a default body. Webhook test results set a `templateFallback` flag whether or not delivery succeeds. Text content types get a readable line; other types get JSON. [API & Webhooks > Webhooks](api-and-webhooks.md#webhooks)
+**Webhook template fallback** - When a custom payload template cannot render for an event, MinusPod sends a default body: a readable line for text content types, JSON otherwise. Webhook test results set `templateFallback` whether or not delivery succeeds. [API & Webhooks > Webhooks](api-and-webhooks.md#webhooks)
 
 ## Y
 
-**YouTube feed** - A podcast feed MinusPod builds from a YouTube playlist, channel or single video: it lists the videos, downloads the audio with yt-dlp, removes sponsor segments and serves the episodes as RSS. Off by default. [YouTube Feeds](youtube-feeds.md)
+**YouTube feed** - A podcast feed MinusPod builds from a YouTube playlist, channel or single video. It lists the videos, downloads the audio with yt-dlp, removes sponsor segments and serves the episodes as RSS. Off by default. [YouTube Feeds](youtube-feeds.md)
 
 **Proxy URL (YouTube)** - A YouTube setting that routes yt-dlp and YouTube Data API requests through an HTTP or SOCKS proxy. [YouTube Feeds > yt-dlp](youtube-feeds.md#yt-dlp)
 
 **yt-dlp** - The command-line downloader MinusPod uses for YouTube. A pinned copy ships in the image, and a copy on the data volume updates daily. [YouTube Feeds > yt-dlp](youtube-feeds.md#yt-dlp)
 
-[< Docs index](README.md) | [Project README](../README.md)
+[< Docs index](README.md) | [Project README](../README.md) | [Feature index](feature-index.md)

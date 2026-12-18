@@ -2,7 +2,7 @@ import { useTransientState } from '../hooks/useTransientState';
 import { pageTitle, heroCard, sectionPad } from '../components/pageStyles';
 import { DEMO_AUDIO_TOOLTIP } from '../demo/copy';
 import { mediaUrl } from '../utils/mediaUrl';
-import { redetectOffTooltip, reprocessMenuCopy, reprocessMenuItems } from '../utils/reprocessMenu';
+import { PASSTHROUGH_OVERRIDE_NOTE, redetectOffTooltip, reprocessMenuCopy, reprocessMenuItems } from '../utils/reprocessMenu';
 import { useState, useRef, useMemo, useEffect } from 'react';
 import { ChevronDown, Pencil, Plus } from 'lucide-react';
 import { useParams, Link, useLocation } from 'react-router';
@@ -16,9 +16,13 @@ import { submitCorrection } from '../api/patterns';
 import { invalidatePatternLists } from '../api/patternQueries';
 import { useAdSieveVoteOffer } from '../hooks/useAdSieveVoteOffer';
 import AdSieveDownvoteOffer from '../components/AdSieveDownvoteOffer';
+import SponsorBlockDownvoteOffer from '../components/SponsorBlockDownvoteOffer';
+import SponsorBlockVoteButtons from '../components/SponsorBlockVoteButtons';
+import { useSponsorBlockVoteOffer } from '../hooks/useSponsorBlockVoteOffer';
 import { APPROVAL_INVALIDATE_KEYS, getSettings } from '../api/settings';
 import { LLM_DISABLED_REASON, isLlmDisabledError } from './settings/LlmGate';
-import { isLlmEnabled } from '../hooks/useLlmEnabled';
+import { isLlmEnabled, useLlmEnabled } from '../hooks/useLlmEnabled';
+import { NO_LLM_DOCS_URL } from '../components/InfoNotice';
 import { isSystemOneChapterRoute } from './settings/systemoneWarnings';
 import { getErrorMessage, jobStateOf } from '../api/client';
 import { SegmentCategoryBadge, KeptBadge, ShortAskBadge } from '../components/SegmentCategoryBadge';
@@ -27,7 +31,7 @@ import LoadingSpinner from '../components/LoadingSpinner';
 import { SkeletonPageHeader, SkeletonRows } from '../components/Skeleton';
 import Artwork from '../components/Artwork';
 import { episodeArtworkSrc } from '../utils/artworkUrl';
-import { isFailedStatus } from '../utils/episodeStatus';
+import { isFailedStatus, isPassthroughEpisode } from '../utils/episodeStatus';
 import { sponsorBlockLabel, sponsorBlockSubmitLabel } from '../utils/sponsorBlock';
 import { getYouTubeSettings } from '../api/youtube';
 import StatusBadge from '../components/StatusBadge';
@@ -66,6 +70,7 @@ import { StageBadge } from '../components/StageBadge';
 import ProcessingRunsTable from '../components/ProcessingRunsTable';
 import CostAmount from '../components/CostAmount';
 import EpisodePlayer from '../components/EpisodePlayer';
+import AudioRemovedBadge, { AudioRemovedNote, showAudioRemoved } from '../components/AudioRemovedBadge';
 import EpisodeLogsCard from '../components/EpisodeLogsCard';
 import { btnBase, btnDestructive, btnLg, btnPrimary, btnSecondary, touchTarget } from '../components/buttonStyles';
 import DropdownMenu, { type DropdownMenuItem } from '../components/DropdownMenu';
@@ -453,6 +458,7 @@ function EpisodeDetail() {
   // own message is shown verbatim.
   const [correctionError, setCorrectionError] = useState<string | null>(null);
   const voteOffer = useAdSieveVoteOffer();
+  const sbVoteOffer = useSponsorBlockVoteOffer();
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [editorSelectedAdIndex, setEditorSelectedAdIndex] = useState(0);
   // Held/rejected row currently open in the standalone waveform editor
@@ -510,6 +516,7 @@ function EpisodeDetail() {
   });
   const unsupportedChapterRoute = isSystemOneChapterRoute(settings);
   const llmDisabled = !isLlmEnabled(settings);
+  const instanceHasLlm = useLlmEnabled();
   const chapterRouteWarning = 'System One cannot generate chapters. Select a chat provider and model.';
   const chapterActionTooltip = chapterSettingsError ? 'Load chapter settings before regenerating chapters.'
     : chapterSettingsPending ? 'Loading chapter settings...'
@@ -653,6 +660,7 @@ function EpisodeDetail() {
     },
     onSuccess: (data, correction) => {
       voteOffer.capture(data);
+      sbVoteOffer.capture(data);
       invalidatePatternLists(queryClient);
       setSaveStatus('success');
       setTimeout(() => setSaveStatus('idle'), 2000);
@@ -941,11 +949,22 @@ function EpisodeDetail() {
   const audioUrl = mediaUrl({ kind: 'audio', url: episode.processedUrl ?? `${URL_PREFIX}/episodes/${slug}/${episode.id}.mp3` });
 
   const shortAskCount = (episode.adMarkers ?? []).filter((m) => m.short_ask === true).length;
+  const hasVotableSponsorBlock = (episode.adMarkers ?? []).some((m) => m.source === 'sponsorblock' && !!m.sb_uuid && !m.sbOwn);
+  const sbVoteBlock = episode.sponsorBlock?.voteBlockReason ?? null;
 
   const renderAdMarkerCard = (segment: AdSegment, index: number) => {
     const correction = getAdCorrection(segment.start, segment.end);
     const result = correctionResultText(correction);
     const recutPending = correction?.correction_type === 'false_positive';
+    const sbVoteButtons = segment.source === 'sponsorblock' && segment.sb_uuid && !segment.sbOwn && slug && sbVoteBlock !== 'disabled' ? (
+      <SponsorBlockVoteButtons
+        slug={slug}
+        episodeId={episode.id}
+        uuid={segment.sb_uuid}
+        vote={segment.sbVote}
+        blockReason={sbVoteBlock}
+      />
+    ) : null;
     return (
     <div
       key={index}
@@ -1085,7 +1104,18 @@ function EpisodeDetail() {
         </div>
       )}
       {/* Detector's note, labelled "Match:" so reviewer-edited text is not read as a sponsor claim. */}
-      {segment.reason && (
+      {segment.reason && sbVoteButtons ? (
+        <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <ExpandableText
+            label="match"
+            className="text-sm text-muted-foreground min-w-0 sm:flex-1"
+          >
+            <span className="font-medium">Match:</span>{' '}
+            <PatternLink reason={segment.reason} />
+          </ExpandableText>
+          {sbVoteButtons}
+        </div>
+      ) : segment.reason ? (
         <ExpandableText
           label="match"
           className="text-sm text-muted-foreground mt-2"
@@ -1093,13 +1123,18 @@ function EpisodeDetail() {
           <span className="font-medium">Match:</span>{' '}
           <PatternLink reason={segment.reason} />
         </ExpandableText>
-      )}
+      ) : null}
       {segment.reviewer_verdict === 'adjust' && (
         <p className="text-sm text-c-teal mt-1 font-mono">
           Reviewer: {formatTimestamp(segment.start)} - {formatTimestamp(segment.end)}
         </p>
       )}
       <CarvedFromHint segment={segment} />
+      {!segment.reason && sbVoteButtons && (
+        <div className="mt-2 flex justify-end">
+          {sbVoteButtons}
+        </div>
+      )}
       {segment.reviewer_verdict && segment.reviewer_reasoning && (
         <ExpandableText
           label="reviewer note"
@@ -1135,7 +1170,11 @@ function EpisodeDetail() {
       return causes.length ? `${head} (${causes.join(', ')})` : head;
     });
 
-  const redetectOff = redetectOffTooltip(feed?.processingMode);
+  // A pass-through feed's episode that an explicit reprocess processed can re-detect from its transcript.
+  const feedIsPassthrough = feed?.processingMode === 'passthrough';
+  const processedDespitePassthrough = feedIsPassthrough && !episode.passthroughEnabled
+    && !!episode.processedMode && episode.processedMode !== 'passthrough';
+  const redetectOff = redetectOffTooltip(feed?.processingMode, processedDespitePassthrough);
   const redetectDisabled = !!redetectOff;
   const chaptersRegenerating = regenerateChaptersMutation.isPending
     || !!episode.chaptersRegenerating;
@@ -1147,6 +1186,7 @@ function EpisodeDetail() {
   // on every reprocess and would flip the label back to "Process".
   const neverProcessed = !(episode.hasBeenProcessed ?? !!episode.processedAt);
   const reprocessLabel = neverProcessed ? 'Process' : 'Reprocess';
+  const audioRemoved = showAudioRemoved(episode);
   // A trigger greyed out for minutes has to carry both its state and its why.
   const reprocessTriggerLabel = reprocessMutation.isPending ? `${reprocessLabel}ing...` : reprocessLabel;
   const reprocessTriggerTooltip = reprocessBlockedReason ?? `${reprocessLabel} this episode`;
@@ -1154,7 +1194,6 @@ function EpisodeDetail() {
   // The per-episode toggle is redundant once the whole feed already runs
   // pass-through (#746); disable it with an explanatory tooltip rather than
   // hiding it, matching the redetectDisabled pattern above.
-  const feedIsPassthrough = feed?.processingMode === 'passthrough';
   const passthroughToggleLabel = episode.passthroughEnabled ? 'Clear pass-through' : 'Set pass-through';
   const passthroughToggleDisabled = feedIsPassthrough || reprocessBlocked || passthroughMutation.isPending;
   const passthroughToggleTooltip = feedIsPassthrough
@@ -1216,8 +1255,8 @@ function EpisodeDetail() {
   const verificationVerdict =
     episode.status === 'completed' && verificationAdsCut != null
       ? verificationAdsCut === 0
-        ? 'Verified: a second scan of the output audio found no remaining ads.'
-        : `Verified: a second scan of the output audio found ${verificationAdsCut} more ad${verificationAdsCut === 1 ? '' : 's'} and cut ${verificationAdsCut === 1 ? 'it' : 'them'}.`
+        ? 'Verified: a second scan found no remaining ads.'
+        : `Verified: a second scan found ${verificationAdsCut} more ad${verificationAdsCut === 1 ? '' : 's'} and cut ${verificationAdsCut === 1 ? 'it' : 'them'}.`
       : null;
 
   const ratingBlock = episode.status === 'completed' && slug && episodeId ? (
@@ -1228,9 +1267,11 @@ function EpisodeDetail() {
         rating={episode.rating}
         requestedRating={parseRateParam(urlParams.read('rate'))}
         onRequestedRatingHandled={clearRateParam}
+        upvotesSponsorBlock={!!episode.sponsorBlock?.voteAllowed && hasVotableSponsorBlock}
       />
       {episode.sponsorBlock && (
         <div className="pt-4 border-t border-border">
+          <h3 className={`${subHeading} mb-2`}>SponsorBlock</h3>
           <SponsorBlockSubmit
             slug={slug}
             episodeId={episodeId}
@@ -1280,6 +1321,9 @@ function EpisodeDetail() {
       </div>
 
       {voteOffer.offer && <AdSieveDownvoteOffer offer={voteOffer.offer} onDone={voteOffer.clear} />}
+      {sbVoteOffer.offer && slug && episodeId && (
+        <SponsorBlockDownvoteOffer slug={slug} episodeId={episodeId} offer={sbVoteOffer.offer} onDone={sbVoteOffer.clear} />
+      )}
 
       {correctionError && (
         <div className="mb-4 p-3 rounded-lg bg-destructive/10 text-destructive text-sm flex items-center justify-between gap-3">
@@ -1299,7 +1343,7 @@ function EpisodeDetail() {
           </div>
           <h1 className={`${pageTitle} min-w-0`}>{episode.title}</h1>
           <div className="col-span-2 sm:col-span-1 sm:col-start-2 flex flex-col gap-2 min-w-0 text-sm text-muted-foreground">
-            <div className="flex flex-nowrap items-center gap-2 max-[360px]:gap-1 max-[360px]:text-xs sm:gap-4">
+            <div className={`flex ${audioRemoved ? 'flex-wrap gap-y-1' : 'flex-nowrap'} items-center gap-2 max-[360px]:gap-1 max-[360px]:text-xs sm:gap-4`}>
               <span className="shrink-0">{formatDate(episode.published)}</span>
               {episode.status === 'completed' && episode.newDuration ? (
                 <span className="shrink-0">{formatDuration(episode.newDuration)}</span>
@@ -1312,6 +1356,7 @@ function EpisodeDetail() {
                 className={`shrink-0 max-[360px]:px-1.5 ${failureReason ? 'cursor-help' : ''}`.trim()}
                 title={failureReason}
               />
+              {audioRemoved && <AudioRemovedBadge className="shrink-0 max-[360px]:px-1.5" />}
               {episode.chaptersAvailable && (
                 <span className={`${badgeBase} ${tint.purple} shrink-0 max-[360px]:px-1.5`}>
                   Chapters
@@ -1329,7 +1374,7 @@ function EpisodeDetail() {
               )}
               {sbLabel && <span className="text-xs text-muted-foreground">{sbLabel}</span>}
               {sbSubmitLabel && <span className="text-xs text-muted-foreground">{sbSubmitLabel}</span>}
-              {episode.passthroughEnabled && (
+              {isPassthroughEpisode(episode) && (
                 <span
                   className={`${badgeBase} ${tint.neutral} cursor-help`}
                   title="Served unmodified; ad processing is skipped for this episode"
@@ -1340,7 +1385,7 @@ function EpisodeDetail() {
               {episode.lowAdYield && (
                 <span
                   className={`${badgeBase} ${tint.warning} cursor-help`}
-                  title={`This run removed ${formatDuration(episode.lowAdYield.removedSeconds)} of ads; this feed's recent episodes average ${formatDuration(episode.lowAdYield.feedAverageSeconds)}. The downloaded copy may have arrived with unfilled ad slots, or ads were missed.`}
+                  title={`This run removed ${formatDuration(episode.lowAdYield.removedSeconds)} of ads; this feed averages ${formatDuration(episode.lowAdYield.feedAverageSeconds)}. Ad slots may have been unfilled, or ads were missed.`}
                 >
                   Low ad yield
                 </span>
@@ -1367,11 +1412,11 @@ function EpisodeDetail() {
                   }`}
                   title={
                     episode.daiDifferential.status === 'ok'
-                      ? 'A second fetch of this episode differed from the first in the marked regions. The differing audio was dynamically inserted.'
+                      ? 'A second fetch differed from the first in the marked regions: dynamically inserted audio.'
                       : episode.daiDifferential.status === 'no_differential'
-                      ? 'A second fetch matched the first everywhere it was compared. No differing ad fill was caught; the feed can still carry dynamic ads.'
+                      ? 'A second fetch matched the first. No inserted ads were caught, but the feed can still carry them.'
                       : episode.daiDifferential.status === 'unreliable_reencode'
-                      ? 'The second fetch was re-encoded end to end, so alignment could not lock on and nearly the whole file read as differing. The result was discarded rather than cutting real content.'
+                      ? 'The second fetch was re-encoded, so nearly the whole file read as differing. The result was discarded to avoid cutting real content.'
                       : episode.daiDifferential.error || 'The second fetch or the comparison failed.'
                   }
                 >
@@ -1477,6 +1522,9 @@ function EpisodeDetail() {
                 />
               </DemoDisabled>
             </div>
+            {feedIsPassthrough && (
+              <p className="text-sm text-muted-foreground">{PASSTHROUGH_OVERRIDE_NOTE}.</p>
+            )}
             {approveMutation.isError && (
               <p role="alert" className="text-sm text-destructive">
                 {getErrorMessage(approveMutation.error, 'Could not approve this episode.')}
@@ -1543,7 +1591,7 @@ function EpisodeDetail() {
           <div className="mt-4 pt-4">
             <div className="flex items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
               <span>
-                The AI detection pass failed during processing. Ads were removed using pattern and cross-fetch evidence only, so some ads may remain.
+                AI detection failed. Ads were removed using pattern and cross-fetch evidence only, so some may remain.
               </span>
               <DemoDisabled>
                 <button
@@ -1590,6 +1638,8 @@ function EpisodeDetail() {
           </div>
         )}
 
+        {audioRemoved && <AudioRemovedNote local={feed?.feedType === 'local'} actionLabel={reprocessLabel} />}
+
         {/* Local feeds keep the uploaded original before processing (hasOriginalAudio since 2.93.2), so preview it
             here. Gated to local feeds and non-completed status so the processed player stays the only one after a
             run. !processedAt also excludes a once-processed episode that is mid-reprocess or failed: status cycles
@@ -1634,8 +1684,21 @@ function EpisodeDetail() {
               <div className="min-w-0">
                 <h2 className={cardTitle}>No ads detected</h2>
                 <p className="text-sm text-muted-foreground">
-                  Spotted an ad the detector missed? Mark it manually so the pattern matcher learns it.
+                  Missed an ad? Mark it so the pattern matcher learns it.
                 </p>
+                {!instanceHasLlm && feed?.feedType !== 'youtube' && (episode.pendingReviewMarkers?.length ?? 0) === 0 && (
+                  <p data-testid="no-llm-zero-ads" className="mt-2 text-sm text-muted-foreground">
+                    No known pattern matched, and this instance runs without an LLM.{' '}
+                    <a
+                      href={NO_LLM_DOCS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={`${touchTarget} text-primary-on-tint underline ${focusRing}`}
+                    >
+                      Running without an LLM
+                    </a>
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -1837,6 +1900,23 @@ function EpisodeDetail() {
               </div>
             )}
           </div>
+
+          {hasVotableSponsorBlock && sbVoteBlock === 'disabled' && (
+            <p className="text-xs text-muted-foreground mb-3">
+              SponsorBlock voting is off.{' '}
+              <Link to="/settings#youtube" className={`text-primary underline underline-offset-2 ${focusRing}`}>
+                Enable in YouTube settings
+              </Link>.
+            </p>
+          )}
+          {hasVotableSponsorBlock && sbVoteBlock === 'no_user_id' && (
+            <p className="text-xs text-warning mb-3">
+              SponsorBlock voting needs a private user ID.{' '}
+              <Link to="/settings#youtube" className={`text-primary underline underline-offset-2 ${focusRing}`}>
+                Open YouTube settings
+              </Link>.
+            </p>
+          )}
 
           {/* AdEditor for reviewing/editing ad detections. The Processed/Original toggle and "Add ad" button live
               inside the modal header so they stay reachable once the editor is open. */}
@@ -2217,9 +2297,7 @@ function EpisodeDetail() {
             storageKey="episode-rejected-detections"
           >
           <p className="text-sm text-muted-foreground mb-4">
-            These detections were flagged but the audio was kept, either
-            because validation rejected them or because they were marked not
-            an ad.
+            Left in the audio: rejected by validation or marked not an ad.
           </p>
           <div className="space-y-3">
             {episode.rejectedAdMarkers.map((segment, index) => (
@@ -2385,7 +2463,7 @@ function EpisodeDetail() {
                 <section id="processing-stats-section" className="scroll-mt-4" aria-labelledby="processing-stats-heading">
                   <h3 id="processing-stats-heading" className={subHeading}>Processing stats</h3>
                   <p className="text-sm text-muted-foreground mb-3">What each run downloaded, detected, and cut</p>
-                  <ProcessingRunsTable runs={episode.processingRuns!} rssDuration={episode.rssDuration} />
+                  <ProcessingRunsTable runs={episode.processingRuns!} rssDuration={episode.rssDuration} feedType={feed?.feedType} />
                 </section>
                 <section id="logs-section" className="scroll-mt-4" aria-labelledby="logs-heading">
                   <h3 id="logs-heading" className={subHeading}>Logs</h3>

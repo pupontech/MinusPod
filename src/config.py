@@ -107,10 +107,18 @@ HOLD_REASON_NO_TRANSCRIPT_EVIDENCE = 'no_transcript_evidence'
 HOLD_REASON_TRANSCRIPT_LOOP = 'transcript_loop'
 # An upstream-transcript-differential gap the LLM did not corroborate (2.98.0).
 HOLD_REASON_TRANSCRIPT_DIFFERENTIAL = 'transcript_differential_unreviewed'
+# A saved user confirm made against a download whose length differs from the current audio.
+HOLD_REASON_CONFIRM_AUDIO_CHANGED = 'confirm_audio_changed'
+# Uncorroborated cuts that together exceed the episode cut-share limit.
+HOLD_REASON_HIGH_CUT_SHARE = 'high_cut_share'
+# Default for max_uncorroborated_cut_share, percent of the episode; 0 disables the guard.
+MAX_UNCORROBORATED_CUT_SHARE = 50.0
+# Original durations further apart than this are different audio files, so a saved confirm's timestamps no longer apply.
+CONFIRM_AUDIO_DURATION_TOLERANCE_SECONDS = 1.0
 # Candidate-only holds whose rejected text must not seed cross-episode false-positive matching.
 SNIPPET_EXCLUDED_HOLD_REASONS = frozenset({
     HOLD_REASON_DIFFERENTIAL_UNCORROBORATED, HOLD_REASON_TRANSCRIPT_DIFFERENTIAL,
-    HOLD_REASON_TRANSCRIPT_LOOP,
+    HOLD_REASON_TRANSCRIPT_LOOP, HOLD_REASON_HIGH_CUT_SHARE,
 })
 # Stages whose markers count as those holds even after hold_reason was popped.
 SNIPPET_EXCLUDED_STAGE_REASONS = {
@@ -132,6 +140,8 @@ REVIEWER_HOLD_REASONS = frozenset({
     HOLD_REASON_REVIEWER_FAILED,
     HOLD_REASON_REVIEWER_REJECT_CONFLICT,
 })
+# Holds recut validation cannot re-derive: the reviewer's, plus the cut-share guard's.
+RECUT_PRESERVED_HOLD_REASONS = REVIEWER_HOLD_REASONS | {HOLD_REASON_HIGH_CUT_SHARE}
 ALL_HOLD_REASONS = frozenset(v for k, v in globals().items() if k.startswith('HOLD_REASON_'))
 
 # Segment categories (issue #565): what kind of content a marker spans. A
@@ -347,15 +357,64 @@ PASS2_AUTOAPPROVE_HOLD_REASONS = frozenset({
 
 
 
+# Marker flag on a hold for audio a reviewer trim excluded but the clamp rules put back; only an operator settles it.
+OVERRULED_TRIM_KEY = 'reviewer_overruled_trim'
+
+
 def _is_wordless_reject_hold(hold: dict) -> bool:
     """A reviewer reject hold over a span the transcript had no words in: the reject judged no speech."""
     return (hold.get('hold_reason') == HOLD_REASON_REVIEWER_REJECT_CONFLICT
             and hold.get('reviewer_saw_no_text') is True)
 
 
+EDGE_TOLERANCE = 0.05
+
+
+def finite_number(value) -> float | None:
+    """Value as a finite float, or None when it is not one."""
+    if isinstance(value, bool):  # float(True) == 1.0, not a timestamp
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def cue_snapped_from(ad: dict, edge: str) -> float | None:
+    """The edge's value before a template cue snap that still holds, else None."""
+    rec = (ad.get('cue_snap') or {}).get(edge)
+    if not isinstance(rec, dict):
+        return None
+    value = finite_number(ad.get(edge))
+    original = finite_number(rec.get('original'))
+    shift = finite_number(rec.get('shift_seconds'))
+    if (value is None or original is None or shift is None or rec.get('template_id') is None
+            or rec.get('source') != AUDIO_CUE_SOURCE_TEMPLATE
+            or abs(value - original - shift) > EDGE_TOLERANCE):
+        return None
+    return original
+
+
+def _is_cue_backed_reject_hold(hold: dict) -> bool:
+    """A reviewer reject hold with an edge still on a template ad-break cue; a remainder pass 2 left out never counts."""
+    return (hold.get('hold_reason') == HOLD_REASON_REVIEWER_REJECT_CONFLICT
+            and not hold.get('pass2_hold_remainder')
+            and any(cue_snapped_from(hold, edge) is not None
+                    and hold['cue_snap'][edge].get('cue_type') in AD_BREAK_CUE_TYPES
+                    for edge in ('start', 'end')))
+
+
+def _is_releasable_reject_hold(hold: dict) -> bool:
+    """A reviewer reject hold a pass-2 re-detection may settle: wordless, or backed by an ad-break cue."""
+    return _is_wordless_reject_hold(hold) or _is_cue_backed_reject_hold(hold)
+
+
 def pass2_may_autoapprove(hold: dict) -> bool:
-    """Whether a pass-2 re-detection may auto-approve this hold: the allowlist or a wordless reject."""
-    return hold.get('hold_reason') in PASS2_AUTOAPPROVE_HOLD_REASONS or _is_wordless_reject_hold(hold)
+    """Whether a pass-2 re-detection may auto-approve this hold: the allowlist or a releasable reject."""
+    if hold.get(OVERRULED_TRIM_KEY):
+        return False
+    return hold.get('hold_reason') in PASS2_AUTOAPPROVE_HOLD_REASONS or _is_releasable_reject_hold(hold)
 
 
 # Holds a reviewed pass-2 subspan may release: the auto-approve set plus the reviewer
@@ -369,7 +428,9 @@ PASS2_REVIEWED_RELEASE_HOLD_REASONS = PASS2_AUTOAPPROVE_HOLD_REASONS | frozenset
 
 def pass2_may_release(hold: dict) -> bool:
     """Whether a reviewed pass-2 subspan, or a pass-2 confirm on recut, may release this hold."""
-    return hold.get('hold_reason') in PASS2_REVIEWED_RELEASE_HOLD_REASONS or _is_wordless_reject_hold(hold)
+    if hold.get(OVERRULED_TRIM_KEY):
+        return False
+    return hold.get('hold_reason') in PASS2_REVIEWED_RELEASE_HOLD_REASONS or _is_releasable_reject_hold(hold)
 
 # Of those, the reasons a pass-2 ad may only corroborate by covering the held span, never by agreeing with the
 # reviewer's stored proposal: that proposal is the trim the hold was created to block, so approving it would
@@ -456,6 +517,12 @@ def is_pending_review(marker) -> bool:
     marker without the field is never counted as a phantom pending review.
     """
     return bool(marker.get('held_for_review')) and not marker.get('was_cut', True)
+
+
+def is_cut_marker(marker) -> bool:
+    """A marker whose span was removed from the audio: cut, not keep-like and not pending review."""
+    return (marker.get('was_cut') is True and not is_keep_like(marker.get('action_applied'))
+            and not is_pending_review(marker))
 
 
 def is_queued(pattern) -> bool:
@@ -780,6 +847,7 @@ AUDIO_CUE_FORMANT_ATTEN_DB = 0.0
 AUDIO_CUE_SNAP_LEAD_SECONDS = 10.0      # Fallback; live value from audio_cue_snap_lead_seconds
 AUDIO_CUE_SNAP_LAG_SECONDS = 4.0       # Fallback; live value from audio_cue_snap_lag_seconds
 AUDIO_CUE_SNAP_CONFIDENCE = 0.80        # Min cue confidence to move an ad edge
+AUDIO_CUE_BLOCK_REACH_SECONDS = 0.0     # Cue block reach; 0 = off, live value from audio_cue_block_reach_seconds
 AUDIO_CUE_CAPTURE_MIN_SECONDS = 0.20    # Shortest cue a user may bracket (match-reliability floor)
 AUDIO_CUE_CAPTURE_MAX_SECONDS = 10.0    # Longest cue a user may bracket
 AUDIO_CUE_CAPTURE_MAX_INTRO_SECONDS = 60.0  # Longest show-intro stinger a user may bracket
@@ -836,6 +904,8 @@ HOLE_RETRANSCRIBE_QUIET_DB = -45.0
 # Pinned-language hole decodes below this word rate are retried with detection, kept at this probability or better.
 HOLE_LANGUAGE_RETRY_MAX_WORDS_PER_SECOND = 0.5
 HOLE_LANGUAGE_MIN_PROBABILITY = 0.8
+# A retried decode needs at least this share of the pinned word count: a pinned decode of foreign speech is often a short translation.
+HOLE_LANGUAGE_RETRY_MIN_WORD_RATIO = 0.5
 # A run of other-language segments shorter than this is not a break (foreign-language ads, hole retry).
 LANGUAGE_RUN_MIN_SECONDS = 5.0
 # A stretch this long with no transcribed speech is audio the reviewer cannot
@@ -987,6 +1057,18 @@ PROCESSING_MODE_SKIP_DETECTION = 'skip_detection'
 PROCESSING_MODE_KEEP_CONTENT = 'keep_content'
 PROCESSING_MODE_STANDARD = 'standard'
 PROCESSING_MODE_CUE_ONLY = 'cue_only'
+# Recorded only: a YouTube run that cut from SponsorBlock marks without the LLM; never a feed setting.
+PROCESSING_MODE_SPONSORBLOCK = 'sponsorblock'
+
+# Mode line labels for the served processing summary.
+PROCESSING_MODE_LABELS = {
+    PROCESSING_MODE_STANDARD: 'Standard',
+    PROCESSING_MODE_KEEP_CONTENT: 'Keep content only',
+    PROCESSING_MODE_SKIP_DETECTION: 'Transcript and chapters only',
+    PROCESSING_MODE_PASSTHROUGH: 'Pass-through',
+    PROCESSING_MODE_CUE_ONLY: 'Cue-only',
+    PROCESSING_MODE_SPONSORBLOCK: 'SponsorBlock',
+}
 
 
 def resolve_feed_processing_mode(podcast_row):
@@ -1010,11 +1092,33 @@ def resolve_feed_processing_mode(podcast_row):
 
 
 def resolve_processing_mode(podcast_row, episode_row):
-    """Effective mode for one episode: a per-episode pass-through override
-    (issue #746) wins over the feed mode; otherwise the feed mode applies."""
-    if episode_row and episode_row.get('passthrough_enabled'):
+    """Effective mode for one episode from its tri-state passthrough_enabled: 1 forces pass-through (#746),
+    0 (an explicit reprocess, #1215) lifts a pass-through feed to the next mode down, NULL inherits the feed."""
+    flag = episode_row.get('passthrough_enabled') if episode_row else None
+    if flag == 1:
         return PROCESSING_MODE_PASSTHROUGH
-    return resolve_feed_processing_mode(podcast_row)
+    mode = resolve_feed_processing_mode(podcast_row)
+    if mode == PROCESSING_MODE_PASSTHROUGH and flag == 0:
+        return resolve_feed_processing_mode({**podcast_row, 'passthrough_enabled': 0})
+    return mode
+
+
+# Processing lanes: a cheap run never waits behind a Whisper+LLM job. The main lane is bounded by max_episodes.
+LANE_MAIN = 'main'
+LANE_LIGHT = 'light'
+# One light run at a time: a recut re-encodes with ffmpeg.
+LIGHT_LANE_LIMIT = 1
+# reprocess_mode of a standalone recut, which reuses the saved detections.
+REPROCESS_MODE_RECUT = 'recut'
+
+
+def resolve_run_lane(podcast_row, episode_row):
+    """Lane for a run known to be cheap up front (pass-through or standalone recut); everything else is main."""
+    if (episode_row or {}).get('reprocess_mode') == REPROCESS_MODE_RECUT:
+        return LANE_LIGHT
+    if resolve_processing_mode(podcast_row, episode_row) == PROCESSING_MODE_PASSTHROUGH:
+        return LANE_LIGHT
+    return LANE_MAIN
 
 
 # Invariant: resolve_feed_processing_mode(updates) == mode for every entry
@@ -1077,6 +1181,8 @@ EPISODE_LOG_LEVELS = (EPISODE_LOG_LEVEL_DEBUG, EPISODE_LOG_LEVEL_INFO)
 
 AUTO_PROCESS_MAX_AGE_HOURS_DEFAULT = 48
 AUTO_PROCESS_MAX_AGE_HOURS_BOUNDS = (1, 720)
+FEED_ADD_BACKFILL_COUNT_DEFAULT = 0
+FEED_ADD_BACKFILL_COUNT_BOUNDS = (0, 25)
 
 DOWNLOAD_HISTORY_RETENTION_DAYS_MIN = 1
 DOWNLOAD_HISTORY_RETENTION_DAYS_MAX = 3650
@@ -1101,6 +1207,7 @@ FEED_REQUEST_TOUCH_INTERVAL_SECONDS = 600
 
 MAX_LLM_WINDOW_AD_MIN = 60
 MAX_LLM_WINDOW_AD_MAX = 900
+MAX_UNCORROBORATED_CUT_SHARE_MAX = 100.0
 
 
 def _episode_log_setting(db, key):
@@ -1251,6 +1358,16 @@ def resolve_review_links_in_notes(db, podcast_row) -> bool:
                                 'review_links_in_notes', False)
 
 
+def resolve_use_publisher_assets(db, podcast_row) -> bool:
+    return _resolve_feed_toggle(db, podcast_row, 'use_publisher_assets',
+                                'use_publisher_assets', False)
+
+
+def resolve_processing_summary_in_notes(db, podcast_row) -> bool:
+    return _resolve_feed_toggle(db, podcast_row, 'processing_summary_in_notes',
+                                'processing_summary_in_notes', False)
+
+
 def resolve_cue_template_score_with_source(db, podcast_id):
     """Per-feed cue match threshold with source tag ('override' or 'global')."""
     try:
@@ -1283,6 +1400,7 @@ _CUE_FLOAT_KNOBS = [
     ('cue_snap_confidence_override',      'audio_cue_snap_confidence',         AUDIO_CUE_SNAP_CONFIDENCE,           'snap_confidence'),
     ('cue_snap_lead_override',            'audio_cue_snap_lead_seconds',       AUDIO_CUE_SNAP_LEAD_SECONDS,         'snap_lead'),
     ('cue_snap_lag_override',             'audio_cue_snap_lag_seconds',        AUDIO_CUE_SNAP_LAG_SECONDS,          'snap_lag'),
+    ('cue_block_reach_override',          'audio_cue_block_reach_seconds',     AUDIO_CUE_BLOCK_REACH_SECONDS,       'block_reach'),
 ]
 
 
@@ -1369,6 +1487,16 @@ def _resolve_snap_flag(db, podcast_id, col):
 def resolve_silence_snap_enabled(db, podcast_id):
     """Per-feed silence-snap opt-in (Phase B). Default False."""
     return _resolve_snap_flag(db, podcast_id, 'silence_snap_enabled')
+
+
+def resolve_precise_cut_edges(db):
+    """Global default for the precise cut-edge steps (word-gap snap, sparse-hole
+    repair, edge fade). Default False; fails closed."""
+    try:
+        return coerce_bool_setting(db.get_setting('precise_cut_edges')) if db else False
+    except Exception:
+        _tunable_logger.warning('precise_cut_edges: read failed; defaulting to False')
+        return False
 
 
 DIFFERENTIAL_FETCH_MODE_AUTO = 'auto'
@@ -1464,6 +1592,16 @@ def valid_auto_process_max_age(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi
 
 
+FEED_ADD_BACKFILL_COUNT_ERROR = 'must be an integer between {} and {}'.format(
+    *FEED_ADD_BACKFILL_COUNT_BOUNDS)
+
+
+def valid_feed_add_backfill_count(value) -> bool:
+    """True for an int (not bool) inside the add-feed backfill bounds."""
+    lo, hi = FEED_ADD_BACKFILL_COUNT_BOUNDS
+    return isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi
+
+
 def resolve_download_history_retention_days(db) -> int:
     """Download history retention in days, clamped to the allowed range."""
     days = db.get_setting_int('download_history_retention_days',
@@ -1534,6 +1672,16 @@ def resolve_max_llm_window_ad_seconds(db) -> float:
         return min(max(value, MAX_LLM_WINDOW_AD_MIN), MAX_LLM_WINDOW_AD_MAX)
     except Exception:
         return MAX_AD_DURATION_WINDOW
+
+
+def resolve_max_uncorroborated_cut_share(db) -> float:
+    """Percent of an episode uncorroborated cuts may remove before they are held; 0 disables."""
+    try:
+        value = float(db.get_setting_float('max_uncorroborated_cut_share',
+                                           MAX_UNCORROBORATED_CUT_SHARE))
+        return min(max(value, 0.0), MAX_UNCORROBORATED_CUT_SHARE_MAX)
+    except Exception:
+        return MAX_UNCORROBORATED_CUT_SHARE
 
 
 def resolve_window_ad_cap(db, podcast_id) -> float:
@@ -1665,6 +1813,8 @@ CUE_CUT_CATEGORY = {
     'ad_break_start': 'sponsor',
     'ad_break_end': 'sponsor',
 }
+# Cue types that mark an ad break. Explicit, so an unknown or missing type never counts as one.
+AD_BREAK_CUE_TYPES = frozenset({'ad_break_boundary', 'ad_break_start', 'ad_break_end'})
 CUE_MATCH_STAGE = 'cue_match'
 AUDIO_CUE_TYPE_DEFAULT = 'ad_break_boundary'
 AUDIO_CUE_TYPE_CONTENT_TRANSITION = 'content_transition'
@@ -1833,7 +1983,7 @@ CHUNK_DEFAULT_DURATION_SECONDS = 1800  # Default if memory detection fails (30 m
 API_CHUNK_DURATION_SECONDS = 600
 
 # Seconds without a local decode before the model is unloaded; the runtime setting overrides the default.
-LOCAL_MODEL_IDLE_UNLOAD_SECONDS_DEFAULT = 300
+LOCAL_MODEL_IDLE_UNLOAD_SECONDS_DEFAULT = 1800
 LOCAL_MODEL_IDLE_UNLOAD_SECONDS_MIN = 10
 LOCAL_MODEL_IDLE_UNLOAD_SECONDS_MAX = 3600
 
@@ -2525,6 +2675,43 @@ def resolve_held_widen_seconds(db) -> float:
     return value if 0.0 <= value <= HELD_WIDEN_MAX_SECONDS else 0.0
 
 
+CUT_EDGE_PAUSE_DROP_DB_DEFAULT = 15.0
+CUT_EDGE_PAUSE_DROP_DB_MIN = 6.0
+CUT_EDGE_PAUSE_DROP_DB_MAX = 40.0
+CUT_EDGE_CROSSFADE_MS_DEFAULT = 40.0
+CUT_EDGE_CROSSFADE_MS_MIN = 0.0
+CUT_EDGE_CROSSFADE_MS_MAX = 200.0
+
+
+def resolve_cut_edge_pause_drop_db(db=None) -> float:
+    """dB drop below local speech defining a cut-edge pause; defaults cleanly on missing or invalid values."""
+    if not db:
+        return CUT_EDGE_PAUSE_DROP_DB_DEFAULT
+    try:
+        value = float(db.get_setting('cut_edge_pause_drop_db'))
+    except Exception:
+        return CUT_EDGE_PAUSE_DROP_DB_DEFAULT
+    if not (math.isfinite(value) and CUT_EDGE_PAUSE_DROP_DB_MIN <= value <= CUT_EDGE_PAUSE_DROP_DB_MAX):
+        return CUT_EDGE_PAUSE_DROP_DB_DEFAULT
+    return value
+
+
+def resolve_edge_crossfade_s(db=None, *, precise_cut_edges: bool | None = None) -> float:
+    """Equal-power cut crossfade in seconds when precise_cut_edges is enabled, else 0.0."""
+    enabled = resolve_precise_cut_edges(db) if precise_cut_edges is None else bool(precise_cut_edges)
+    if not enabled:
+        return 0.0
+    if not db:
+        return CUT_EDGE_CROSSFADE_MS_DEFAULT / 1000.0
+    try:
+        ms = float(db.get_setting('cut_edge_crossfade_ms'))
+    except Exception:
+        return CUT_EDGE_CROSSFADE_MS_DEFAULT / 1000.0
+    if not (math.isfinite(ms) and CUT_EDGE_CROSSFADE_MS_MIN <= ms <= CUT_EDGE_CROSSFADE_MS_MAX):
+        return CUT_EDGE_CROSSFADE_MS_DEFAULT / 1000.0
+    return ms / 1000.0
+
+
 def resolve_chapter_geometry(settings: dict | None = None):
     """Read (target, window, max_boundaries, min_duration) for chapter density.
 
@@ -2898,6 +3085,9 @@ SETTING_CONSTRAINTS = {
     'community_snapshots_keep': SettingConstraint(
         'int', COMMUNITY_SNAPSHOTS_KEEP_MIN, COMMUNITY_SNAPSHOTS_KEEP_MAX),
     'gpu_transcribe_max_concurrent': SettingConstraint('int', 1, 8),
+    'gpodder_settle_seconds': SettingConstraint('int', 0, 600),
+    'gpodder_full_check_hours': SettingConstraint('int', 0, 168),
+    'abs_max_episodes_to_keep': SettingConstraint('int', 0, 1000),
     'whisper_cpu_threads': SettingConstraint('int', 0, 64),
     'community_consent': SettingConstraint('choice', options=CONSENTS),
     'community_instance_id': SettingConstraint('pattern', pattern=r'[0-9a-f]{64}', hint='64 hexadecimal characters'),

@@ -8,6 +8,273 @@ Alongside the standard sections, a "Breaking" section marks changes
 that require operator action; these are surfaced at the top of stable
 release notes.
 
+## [2.104.29] - 2026-12-17
+
+### Added
+
+- Processing stats shows the file size before and after for each run, in the run's Ads and audio panel. Runs from earlier versions show a dash. API: each `processingRuns` entry has `originalSizeBytes` and `processedSizeBytes`.
+- New setting Cut speech-free gaps next to ads, in Settings > Detection > Ad detection, with a per-feed override in Feed settings. It is off by default, which keeps music that touches an ad. Turn it on to cut such gaps with the ad. API: `vadGapCutSpeechlessAdjacent` in settings and `vadGapCutSpeechlessOverride` on a feed.
+
+### Changed
+
+- On YouTube feeds the Full reprocess menu item is now named Reprocess with AI. It runs AI detection on that one episode even when SponsorBlock has marks, and the marks are still cut. What it does is unchanged, and the API mode is still `full`.
+
+### Fixed
+
+- Music next to an ad is no longer cut with it by default. A gap that was transcribed a second time without voice detection and still held no speech is now left in, where before it was folded into the ad beside it. A silence beside such a gap also no longer counts as evidence for the ad.
+- The episode row menu no longer offers Re-detect ads for a processed episode that has no saved transcript, such as a YouTube episode cut from SponsorBlock markers. The server refused that request with a 400.
+- API: `GET /api/v1/feeds/{slug}/episodes` and the latest episodes in `GET /api/v1/feeds` include `transcriptAvailable`.
+- API: `GET /api/v1/episodes/processing` returned `startedAt` as a number for a running job. It is now an ISO 8601 string, as documented.
+
+## [2.104.28] - 2026-12-17
+
+### Added
+
+- OpenRouter decision models work through the System One compatible provider: set the base URL to `https://openrouter.ai/api/v1` and use an OpenRouter key. With that base URL the model list and Test connection use OpenRouter's catalog of decision models. Before, the list showed none of those models. Tested with `typesafe/jev-1.14`. See [System One](docs/system-one.md#using-openrouter).
+
+### Fixed
+
+- Processing no longer fails with `unsupported format string passed to NoneType.__format__` on a host where available memory cannot be read, such as one without `/proc/meminfo` and without `psutil`. Every episode failed there before transcription started.
+- The `GPU memory unreadable, sizing chunks from system RAM` warning is logged only when the transcription device is `cuda`. A CPU host logged it twice per episode.
+- Update check: after a failed request to GitHub, MinusPod waits 5 minutes before asking again. Until then it answers from the last good list if it has one, and repeats the error if not. Before, every call to `GET /api/v1/system/updates` during an outage sent a new request. When GitHub answers with an error such as a rate limit, its message is now in the log line.
+- First-time setup no longer requests the encryption key when no password is set. The server refuses that request.
+
+## [2.104.27] - 2026-12-16
+
+### Added
+
+- A fresh install needs no `.env` file. Download the compose file, create `data`, run `docker compose up -d`, and finish in the browser.
+- Setup token: first-time setup from a direct connection on loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7` or `fe80::/10` needs no token. Open the page and set a password. A token is needed through a reverse proxy (a request with `X-Forwarded-For` or `Forwarded`) and from any other address, including the `100.64.0.0/10` range Tailscale uses. For those cases MinusPod generates a one-time token and logs it once at startup. Read it with `docker compose logs minuspod` (CPU file: `docker compose -f docker-compose.cpu.yml logs minuspod`). It is deleted when the password is set. `MINUSPOD_SETUP_TOKEN_REQUIRED=true` asks for the token from every caller except direct loopback. `MINUSPOD_SETUP_TOKEN` in the environment still works and wins. It is required from everyone except direct loopback.
+- Until a password is set, anyone who can reach the page on the local network can set it. With Docker Desktop, a port forwarded from the internet looks like a local connection, so set the password right after the first start.
+- Encryption key: a fresh install with no `MINUSPOD_MASTER_PASSPHRASE`, no password and no stored provider keys generates a key file in the data folder. Provider API keys are encrypted with it. Setup shows the key once so you can save it, and Settings > Data and security > Security shows it again. You need it to restore an encrypted database backup. `MINUSPOD_MASTER_PASSPHRASE` always wins, and installs that already run without one are not changed. A key stored beside the database does not protect a copy of the whole data folder.
+- Feed address: the address written into feeds can be saved from the setup screen or Settings instead of `BASE_URL`. `BASE_URL` still wins and locks the field. A saved address applies without a restart.
+- `docker-compose.apple-silicon.yml`: the CPU compose file with the remote transcription backend pointed at a Parakeet server running natively on the Mac (`host.docker.internal:8080`), because Docker Desktop cannot give a container the Mac GPU. Untested on real hardware. See [MinusPod on Apple Silicon](docs/apple-silicon.md).
+- API: `GET /api/v1/setup/state`, `POST /api/v1/setup/complete`, `GET /api/v1/setup/encryption-key`, `POST /api/v1/setup/encryption-key/acknowledge` and `PUT /api/v1/settings/base-url` (session only, so an API token gets 403, and each change is logged). `GET /api/v1/auth/status` gains `setupTokenSource` and `setupComplete`, and `settings` in `GET /api/v1/system/status` gains `baseUrlSource`.
+- A First-time setup video in `docs/videos`, embedded in Installation and Docker Desktop. It walks a fresh install through the password, feed address, encryption key and AdSieve choice. The docs screenshots and all the other videos were redone in the default Ayu theme, and a new AdSieve video is embedded in the AdSieve docs page.
+- Feed-only port: set `MINUSPOD_FEED_PORT` (for example `8010`) and MinusPod also listens on that port. It serves only what podcast apps fetch: feeds, episode audio, transcripts, chapters, chapter images, artwork, the cover image and the OPML export (GET and HEAD). Everything else, including `/ui`, the rest of `/api`, `/health`, the favicon, static files, unknown paths and every method other than GET and HEAD, returns an empty 404. No session or CSRF cookie is set. The port comes from the connection, so `Host` and `X-Forwarded-Host` headers cannot change it. Point a tunnel or port-forward at it, for the bundled tunnel `http://minuspod:8010` instead of `http://minuspod:8000`. Off when unset. With `GUNICORN_BIND` set, list an address on the feed port there too. All compose files pass the variable through and carry a commented port mapping. See [Feed-only port](docs/security-and-storage.md#feed-only-port).
+- Audiobookshelf sync: MinusPod can send new episodes to an Audiobookshelf podcast library as they finish processing. It is one way and off by default, set up under Settings > General > Integrations > Audiobookshelf sync and in the API. It needs an admin API key and a feed address Audiobookshelf can reach. Episodes processed before sync is turned on are not sent. Each feed has an **Exclude from sync** switch in its settings, and deleting a feed can optionally remove its podcast from Audiobookshelf without deleting downloaded files. See [Audiobookshelf sync](docs/audiobookshelf-sync.md). (#1226)
+- Episodes to process when a feed is added (`feedAddBackfillCount`, 0 to 25, default 0, in Settings > Global defaults). On the first successful refresh of a feed added through Add feed, YouTube add or OPML import, the newest N episodes are queued regardless of age. The auto-process window still applies. See [Configuration](docs/configuration.md#auto-process-window).
+
+### Changed
+
+- Both compose files now pass `BASE_URL=${BASE_URL:-}` and give empty defaults to variables that had none, so starting with no `.env` prints no warnings.
+- With `MINUSPOD_FEED_PORT` set and `SESSION_COOKIE_SECURE` unset or `auto`, the session and CSRF cookies are Secure only when the request itself is HTTPS, and `BASE_URL` no longer affects it. A public `https://` feed address plus the UI on plain LAN http can sign in. An explicit `true` or `false` still wins. Nothing changes without the feed port.
+- The setup screens say to run `docker compose up -d` after editing `.env`, because `docker compose restart` keeps the old values.
+- With `SESSION_COOKIE_SECURE` on `auto` and no `BASE_URL` in the environment, the session cookie is Secure when the request is HTTPS or the saved feed address is https. A saved http address no longer makes an HTTPS request non-Secure, and a plain-HTTP login on a LAN address still works.
+- Installs that already had a password or a feed are marked set up and see no new steps.
+- A gPodder server URL over plain `http://` is now refused for literal addresses that were accepted before and cannot be used. They are the unspecified addresses `0.0.0.0` and `[::]`, reserved ranges such as `240.0.0.0/4` and `255.255.255.255`, and the cloud metadata address `fd00:ec2::254`. Private and loopback addresses work as before.
+- Updated `openai` to 3.68.0 and `lucide-react` to 1.91.0.
+- The onnxruntime "GPU device discovery failed" message that the transcription helper prints on every model load is now logged at INFO. Transcription was never affected.
+- Documentation links in the app and the README open `https://minuspod.app/docs/`. The old `docs.minuspod.app` address redirects there.
+- Pass 2 can release a detection the reviewer rejected when an edge of it sits on an ad-break cue template match. Such a rejection was already held for review because of the cue. A pass-2 finding of the same ad was ignored unless the transcript had no words in the span. The existing confidence and coverage rules apply: a finding that covers most of the hold releases it, and a partial one goes to the pass-2 reviewer first.
+
+### Fixed
+
+- Cancel and Confirm in a confirmation dialog opened from a form, such as the provider key form, no longer submit that form.
+- A Settings section opened right after the page loads no longer stays at a fixed height, which could cut off content that appeared later.
+- A rejected detection that pass 2 released stays cut on later recuts. The second recut took the stored reviewer rejection as final and put the ad back.
+- When a reprocess made a reviewer hold wider than the one pass 2 had approved earlier, the audio outside the approved hold could be cut without review. It now stays held.
+- An unauthenticated `GET /api/v1/auth/status` no longer creates the generated setup token. The token is created at startup and when the password is removed, so it is always logged.
+
+## [2.104.26] - 2026-12-15
+
+### Changed
+
+- Stats > Downloads lists blocked clients in their own Blocked clients table. Top clients now shows only clients that do not match a blocked user agent. The totals still count blocked clients. In the API, `GET /api/v1/stats/downloads` returns them in `byBlockedClient`.
+
+## [2.104.25] - 2026-12-15
+
+### Added
+
+- Stats has a Downloads section (#1219). It shows episode downloads by podcast apps, the raw request count, unique clients and episodes downloaded. Below are a downloads-per-day chart and tables by subscriber key, podcast and client app. The subscriber table lists distinct IPs and the last download for each key, so a shared or leaked key stands out. Rows link to History > Downloads with the same filter. The section uses the page's date range and podcast filter, and covers only the download history retention window (90 days by default). API: `GET /api/v1/stats/downloads`.
+- Precise cut edges now places cuts on the waveform as well as on word times (#1218). When no pause 20 dB below the speech is found, it tries shallower pauses and then the quietest point of the gap between two words. Near-digital silence within 0.5 s of an edge, which marks an inserted ad, is preferred over word times. A cut with no replacement clip is joined with an equal-power crossfade that leaves the episode length unchanged. Two settings under **Precise cut edges** in Settings > Global defaults tune it. **Pause drop below speech (dB)** (`cutEdgePauseDropDb`) takes 6 to 40, default 15. **Cut edge crossfade (ms)** (`cutEdgeCrossfadeMs`) takes 0 to 200, default 40, and 0 keeps plain cuts. They show only while Precise cut edges is on. Contributed by no84by.
+
+### Changed
+
+- With Precise cut edges on, an edge that already sits in a pause moves up to 0.25 s further into it, inside the same word gap, so the fade stays in the pause. Episodes processed earlier keep their cuts until reprocessed or recut.
+
+### Fixed
+
+- The tooltip value on a podcast's ad distribution chart is readable in the dark theme. It was black on the dark card.
+
+## [2.104.24] - 2026-12-14
+
+### Added
+
+- A cut share limit (`maxUncorroboratedCutShare`, Settings > Detection > Ad detection, default 50%). Cuts with no supporting evidence are held for review as "Large share of episode" when together they would remove more than this share of an episode. The audio stays in. This stops a wrong-language transcript or a weak model from removing most of an episode. Cuts backed by a confirmation, a pattern, a fingerprint, a cue, SponsorBlock or the cross-fetch comparison are not counted or held. Neither are description chapter trims or the intro, outro and recap segments a feed is set to cut. Set it to 0 to turn it off.
+- A processing summary can end the served episode description: a cut line such as `3 ads removed (4:12)` or `No ads removed`, and a `Mode:` line naming how the episode was processed. It comes after the review links. Turn it on with "Add a processing summary to episode descriptions" under Settings > Output (`processingSummaryInNotes`), or per feed with the processing summary override. It is off by default. Pass-through episodes get the mode line only.
+- Episodes in the API carry `processedMode`, the mode the last run used, and the web UI uses it to tell pass-through episodes apart.
+- Pass-through runs and standalone recuts run in a light lane beside a full pipeline run, so they no longer wait behind a long job or hold one up (#1213). The light lane runs one job at a time.
+- Pass-through feeds get a grayscale MinusPod badge on their cover art, so they look different from feeds that cut ads (#1213).
+- "Use publisher transcript and chapters" (`usePublisherAssets`, Settings and per feed, off by default) lets a feed in Skip ad detection mode use the transcript and chapters the publisher links instead of Whisper and the chapter model. MinusPod falls back to Whisper when the transcript is missing, untimed, cannot be fetched or does not match the audio.
+- Reprocess, Full reprocess and Re-detect on a pass-through feed now process that episode, whether you pick one episode, several, or reprocess all (#1215). Automatic runs on that feed stay pass-through.
+- `benchmark e2e` in `benchmarks/llm` scores the final cuts of a running server against labelled episodes, in seconds. It reports how much of the cut audio was ad and how much of the ad audio was cut, and skips any episode whose audio is not the audio that was labelled.
+
+### Changed
+
+- Saving several description settings at once (chapter list, review links, processing summary) rebuilds the served feeds once. Before, each changed setting started its own rebuild.
+- Changing a feed's processing mode refreshes its served feed and cover art right away.
+- Docs: new "When episodes appear in the feed" section explains when an episode is listed, when playing it starts processing, and what Hide unprocessed and manual approval change (#1193).
+- Dependencies: openai 3.66.0, scikit-learn 1.10.0, ctranslate2 4.9.2, python-slugify 9.2.1, nvidia-ml-py 13.620.70, lucide-react 1.89.0, vitest 5.1.2, eslint 10.16.0, typescript-eslint 8.75.0 and @vitejs/plugin-react 6.3.1 (#1203 to #1212).
+
+### Fixed
+
+- Rebuilds of one feed's served RSS no longer overwrite each other. They now run one at a time across web workers and background threads, so an older render cannot replace a newer one.
+- Transcript text from cut audio no longer shows up in the processed transcript when a publisher transcript has no word timings.
+- A saved publisher transcript is reused only if it came from the episode's current transcript URL. Older episodes fetch it again once.
+
+## [2.104.23] - 2026-12-13
+
+### Fixed
+
+- An ad found from a one-line pattern match no longer shows a "Held for review" note after the reviewer has cut or rejected it.
+- When the reviewer widens a cut, a one-line pattern match beside it now stops at the widened edge, so the two cuts cannot overlap.
+
+## [2.104.22] - 2026-12-13
+
+### Added
+
+- `DELETE /api/v1/episodes/{slug}/{episode_id}/corrections/{correction_id}` removes one correction from an episode, so a confirm or rejection made by mistake can be taken back. Only the correction is removed. Patterns, fingerprints and audio stay as they are, and the change shows on the next redetect or recut.
+
+## [2.104.21] - 2026-12-13
+
+### Added
+
+- Settings has a new switch under Global defaults, "Precise cut edges" (`preciseCutEdges`). It is off by default. When it is on, each cut edge moves into the pause beside the nearest sentence or word boundary, so a cut does not start or end inside a word. An edge moves at most 1.5 seconds, and the fade at that edge is kept inside the pause. A long transcript line that holds almost no words is also transcribed again, and the new text is used only when it has at least twice the words. Edges you confirmed and edges the reviewer locked are never moved. Neither are the start and end of the episode, cue cuts, fingerprint matches, dynamically inserted ad cores and splice edges. (#1202)
+
+### Changed
+
+- Marker reasons for a text pattern match now say "opening line" and "closing line" where they said "intro" and "outro". The old words meant the ad's own first and last line but read as the show's intro and outro.
+- Markers have a new field, `pattern_open_edge`, set to `start` or `end` on a text pattern match that found only one line of an ad.
+- Help text across Settings, feed settings and the episode pages is shorter. A toggle no longer states its default, and the detail about how a setting works is in the docs. No setting, label or button changed.
+- When cuts from the two passes merge into one, the merged cut keeps the edge protection of the cut whose edge it uses: splice anchors, cue snaps, transcript alignment and dynamically inserted ad cores. This applies whether or not "Precise cut edges" is on.
+
+### Fixed
+
+- An ad could stay in the audio when a stored pattern matched only its closing line. This happens when a sponsor runs a new version of an ad that shares only the sign-off with the version the pattern was learned from. The match covered just those few seconds, and anything under 7 seconds was rejected as too short, whatever its confidence. In one case a 30-second ad was left in after its last 5.4 seconds matched at 90%. Such a match now goes to the ad reviewer. The reviewer is told that only the closing line (or only the opening line) matched, and it looks for the other end of the ad. If the result is at least 7 seconds long, the ad is cut. If the reviewer cannot place the other end, fails or is turned off, the match is held for review as "Unverified pattern bounds". A match below the cut threshold is still rejected.
+- When the reviewer extends one of these matches, it stops at any ad that is already being cut. Before, only kept segments and your own rejections stopped it.
+
+## [2.104.20] - 2026-12-13
+
+### Added
+
+- An episode that was processed before and no longer has its audio shows an "Audio removed" chip next to its Discovered status. The chip appears in episode lists, on the dashboard and on the episode page. Retention, Delete and "Clear all processed audio" all remove audio this way. The episode page also says that the audio is processed again when a podcast app requests it. The chip is hidden while the episode is queued or processing. API: episodes carry `audioRemoved`. (#1199)
+
+### Fixed
+
+- A feed document that the host cuts off partway no longer delays new episodes. MinusPod still rejects the document, keeps the stored episodes and retries. It now also takes new episodes from the complete items before the cut and queues them. Before, nothing was read from the document until the host served a whole one, which could take hours.
+
+## [2.104.19] - 2026-12-12
+
+### Changed
+
+- The ad reviewer can trim an ad, and the boundary rules can then put some of that audio back. When they put back more than 10 seconds and at least 10 words, MinusPod now cuts only the part both agree on and holds the rest for review as a reviewer boundary conflict. Before, the wider span was cut with no hold. Verification never approves or releases one of these holds, so each waits for your decision. When the agreed part is under 10 seconds, the whole ad is held. Expect a few more holds on shows with long pre-rolls. (#1197)
+- Markers have a new field, `reviewer_overruled_trim`, set on these holds.
+
+### Fixed
+
+- On a long episode the cross-fetch comparison could run a dynamically inserted ad block well past the real end of the ads. A pre-roll then took the start of the show with it. The comparison used only the 400 longest pauses in the file as landmarks, which left minutes at a time with none. It now also keeps the longest pause in every 30 seconds. On three 170-minute test files the end of the block moved 58 to 105 seconds earlier, onto or near the real end of the ads. (#1197)
+- A heuristic pre-roll or post-roll guess no longer counts as independent evidence when verification decides whether to approve or release a hold. (#1197)
+- An approval that verification filed automatically is no longer treated as a user-approved span when the episode is reprocessed. It used to clamp the ad to that span and skip the reviewer on every later run. Your own confirmations work as before, and no stored correction is changed. (#1197)
+
+## [2.104.18] - 2026-12-12
+
+### Added
+
+- On a YouTube episode, each ad that came from SponsorBlock has upvote and downvote buttons. It is off by default: turn on **Allow SponsorBlock votes** in Settings > YouTube (`sbVoteEnabled`). Votes are sent to the SponsorBlock server with your SponsorBlock user ID. Segments this instance submitted cannot be voted on. API: `POST /api/v1/feeds/{slug}/episodes/{id}/sponsorblock/vote`. See [YouTube feeds](docs/youtube-feeds.md).
+- With voting on, a thumbs up on a YouTube episode upvotes its SponsorBlock segments, and so does Confirm on a single SponsorBlock segment. The votes are sent in the background. Rejecting a SponsorBlock segment on the episode page, Detected ads tab or Ad review tab offers a downvote, and nothing is downvoted automatically.
+- After a YouTube episode is cut from SponsorBlock marks, MinusPod keeps checking SponsorBlock for that video. When a new segment appears, it recuts the episode from the retained original audio, with no LLM run and no new download. A video's later ad reads can be marked after the first check. Checks run at the watch interval (6 hours by default) until the watch ceiling (7 days after publishing). A failed recut leaves the episode published as it was and is tried again at the next check. An episode with no retained original is not recut. It is on by default: turn it off with **Re-check SponsorBlock after the first cut** in Settings > YouTube (`sbRecheckEnabled`). Pass-through feeds are not re-checked.
+- A SponsorBlock section on the Stats page: episodes cut from SponsorBlock marks, segments used and time removed, segments by category, episodes still waiting for marks, segments submitted and votes cast. API: `GET /api/v1/stats/sponsorblock`.
+- Patterns learned from SponsorBlock segments have their own source, `sponsorblock`, with a badge and a Source filter option on the Patterns page. They are never sent to AdSieve: SponsorBlock data is licensed CC BY-NC-SA 4.0, so these patterns stay on the instance that learned them. They have no Share control, Submit to AdSieve skips them, and the source is kept through merge, split, cleanup and import.
+- A SponsorBlock sponsor or self-promotion segment is now learned as a pattern even when no sponsor can be named from the captions. The pattern applies to that show only and is listed as "Sponsor read". Pattern Cleanup reviews these patterns like any other and proposes a sponsor name. With **Fix new patterns automatically** on, a proposed name is applied without asking only when it is already in your sponsor list.
+- Audio leveling can be set per feed: Use global, On or Off, under Feed settings (`audioNormalizeOverride`). The intensity stays global. (#1195)
+- Notices for running without an LLM. Settings shows one under the LLM provider when it is None, and a completed episode with no ads found says that no known pattern matched. The README, installation and LLM provider docs have a "Choose a setup" guide that says what this mode cuts and when to use it.
+- Settings recommends the ad reviewer when an LLM is configured and the reviewer is off. System health shows a neutral "Ad reviewer: off (recommended)" row that does not change the health badge.
+
+### Changed
+
+- The ad reviewer is on by default for new installs. An existing install keeps its current setting.
+- The ad reviewer's provider and model are now chosen under Settings > AI models, next to the detection and verification models. The Ad reviewer section keeps the switch and its other settings and shows which model it runs on.
+- When detection uses System One, the message that the ad reviewer does not run is now informational.
+- Ayu is the default theme in a browser that has no saved theme. A saved choice is kept, and Slate is still in the picker.
+- The pattern file export includes each pattern's source, and an import keeps `sponsorblock`.
+- The AdSieve section on the Stats page pairs related metrics side by side on desktop and uses two columns on phones instead of a long single-column list, and its network section shows patterns added per day as a bar chart.
+- The Submit to SponsorBlock dialog adds a Select all toggle when two or more segments can be sent, status badges for submitted, duplicate and rejected rows, and a retry button if loading fails.
+- In AdSieve sharing and Settings, the review step frames duplicate matches in their own card, Settings > AdSieve separates Public ID and Private instance ID with copy controls and confirms removing all patterns in a dialog, and Settings > YouTube aligns toggle descriptions and combines missing-ID warnings.
+- The docs recommend running the ad reviewer on a more capable model than detection and verification, and have a Pocket Casts section that covers authenticated feeds and transcripts. The AdSieve docs state that AdSieve is not affiliated with SponsorBlock.
+
+- Upgrade: the first start after upgrading rebuilds the patterns table once to allow the `sponsorblock` source. It needs free disk space for a second copy of the table. Every pattern and the rows that reference it are copied unchanged, and a failed rebuild rolls back and is retried on the next start.
+- Upgrade: during that rebuild, an existing automatically learned pattern is retagged as `sponsorblock` only when the stored data proves it came from a SponsorBlock segment. A pattern already submitted to AdSieve is left as it is.
+- Upgrade: YouTube episodes cut from SponsorBlock marks in the last 7 days start being re-checked, spread across one watch interval.
+
+### Fixed
+
+- A YouTube channel that only has live streams no longer fails every refresh with "The playlist does not exist". With Shorts off, a channel with no long-form uploads list now lists its finished live streams. (#1192)
+- A recut now applies audio leveling, so a leveled episode stays leveled after a correction, an approve and recut, or a pending recut. A recut uses the audio settings in force when it runs.
+- A pattern learned from a SponsorBlock segment could be submitted to AdSieve. It is now refused.
+- The YouTube feeds page said both that patterns are learned from SponsorBlock marks and that they never are. It now says they are learned and stay on the instance.
+
+## [2.104.17] - 2026-12-10
+
+### Added
+
+- Block reach, a new audio cue setting (Settings > Detection, and per feed under the feed's cue settings; `audioCueBlockReachSeconds` and `cueBlockReachOverride` in the API). It is for shows whose ad break opens with a bumper sound and then runs several reads with host banter and promos between them. When an ad-break cue is followed by a cut within the set number of seconds, the cut starts at the cue. Gaps between the cuts that follow are cut too. The range is 0 to 600 seconds, and the default of 0 leaves it off. A block stops at kept audio, a rejected or trimmed span, a marker held for review, a show intro or outro cue, and another ad-break cue. Patterns are still learned from the original read only. See [Audio cues](docs/audio-cues.md#block-reach).
+
+### Changed
+
+- With a pinned transcription language, a sparse hole is decoded again with language detection. That second decode is now accepted when it is in another language and has at least half as many words as the pinned one. It used to need more words than the pinned decode, so a real foreign-language ad was rejected at 3 words against 4 when the pinned decode was a short translation.
+
+### Fixed
+
+- A confirmed ad saved against an earlier download is no longer cut at its old position after the episode is downloaded again with a different ad layout. Each correction now records the length of the audio it was made on. When the audio is more than 1 second longer or shorter, the part of the confirmed span that no detection covers is held for review as "Audio changed since confirm". Corrections saved before this version are stamped with the episode's current length, so one that was already out of date cannot be told apart. A new layout with the same total length is not detected.
+- The YouTube metadata backfill check no longer reads every episode row when nothing is waiting. It runs every 10 minutes and took 5.7 seconds once on a library of about 17,700 episodes. A new index limits it to YouTube episodes that still need metadata.
+- Lines the transcription helper writes to its error output are logged without terminal color codes. ONNX Runtime colors its warnings, and those codes appeared in the log as raw escape characters.
+
+## [2.104.16] - 2026-12-09
+
+### Changed
+
+- The local transcription model, faster-whisper or Parakeet, now runs in its own helper process (`python -m transcribe_helper`) instead of inside the web worker. One helper runs per instance. It starts with the first local transcription, holds the model's RAM and GPU memory, and exits when the model unloads. So `ps` and `docker top` show one more process while a model is loaded, and GPU memory is freed when it exits. Transcripts, settings and the API are unchanged, and there is no new setting. The first transcription after an idle unload waits for the helper to start and load the model.
+- An unload, a reload, a device change or a model switch now waits for running transcriptions to finish instead of interrupting them.
+- A cancel stops a Parakeet transcription between its 30 second windows, and a Whisper transcription between segments. A Parakeet transcription used to stop only between chunks.
+- If the helper crashes, the chunk or episode fails with a message that gives the exit code or signal, and the next transcription starts a new helper. The episode is retried under the normal retry limit of 4 attempts.
+- A cancel now stops the run's ffmpeg, ffprobe and yt-dlp processes at once instead of waiting for them to finish. A cancel made through another web worker is picked up within 15 seconds.
+- The image check now runs the helper's self-check, so an image whose speech libraries fail to import is caught before release.
+
+### Fixed
+
+- Loading the local transcription model no longer freezes the web server. Creating an ONNX Runtime session holds the Python interpreter lock for the whole load, about 6 to 7 seconds on a GPU host. That stopped every request thread in the worker doing the load. The load now happens in the helper process.
+- The processing hard timeout (default 7200 seconds, Settings > Transcription) is enforced again. Since 2.96.22 it did not stop a run: it only limited how long the automatic queue waiter followed one. A run older than the timeout now stops at its next check, and the episode is marked failed with `Processing stopped at the hard timeout of <N>s`. That counts as one retry. Partial output is removed and the slot is freed. A changed setting applies to jobs already running, and a user cancel that arrives first still counts as a cancel.
+- At the hard timeout the run's own ffmpeg, ffprobe and yt-dlp processes are stopped. If the run still has not ended 120 seconds later, its slot is released anyway and an error with the stuck thread's stack is logged. That one episode cannot be restarted until the app restarts, and a start attempt answers `already_processing`.
+- A cancelled run that never stops is released after the hard timeout plus 120 seconds. The episode goes back to pending, no retry is counted, and an error with the stuck thread's stack is logged. That episode cannot be restarted until the app restarts.
+- Parakeet decoding on the CPU uses the configured CPU worker count when the GPU is selected but the runtime falls back to the CPU provider without an error. It used one worker.
+- The automatic queue waiter no longer gives up on a run at the hard timeout and returns its queue row to pending while the run is still going. It follows the run until it ends, and the hard timeout ends the run.
+
+## [2.104.15] - 2026-12-09
+
+### Added
+
+- gPodder sync: MinusPod can push its feed URLs to a gPodder server (oPodSync, gpodder.net, Podfetch) as subscriptions, so podcast apps that sync with it pick up feeds you add and drop feeds you delete. Off by default, under Settings > General > Integrations, and in the API. See `docs/gpodder-sync.md`. (#1189)
+- The AdSieve review step names the pattern a duplicate or close variant matched. It shows the sponsor, a short excerpt and the similarity, with a link to the pattern. `POST /api/v1/patterns/preview-export` returns these as `matchPatternId`, `matchSponsor` and `matchExcerpt` in `dedupe`.
+- After a pattern is sent, the review step lists the intro and outro variants AdSieve did not keep, with the reason for each.
+- An approved "Review with cleanup first" suggestion can be undone from the review step.
+
+### Changed
+
+- The feed authentication switch and Regenerate key warn first when gPodder sync is on, because a new key changes every pushed feed URL and synced apps lose listening state on the old subscriptions.
+- Text pattern matching is faster with a large AdSieve catalog. With 50,000 patterns the longest benchmark episode took 2.3 seconds, down from 84.1.
+- The intro and outro search skips a sponsor pattern when the episode never names that sponsor or one of its aliases. Such a pattern no longer matches on another sponsor's generic lead-in line. Intro, outro, recap and interaction patterns are searched as before.
+- AdSieve patterns no longer change how your own patterns score. The two sets are weighted separately.
+- The local transcription model now stays loaded for 30 minutes after its last transcription, up from 5. Loading a model pauses the worker doing the load for a few seconds, and a longer time means fewer reloads. GPU memory stays in use longer while the model is idle. Installs that never changed the setting move to 1800 seconds on upgrade, and a value you set is kept. Change it under Settings > Transcription, "Unload idle model after".
+- The pinned AdSieve contract is 0.19.0. The server now documents its 405 answer, and nothing else a client reads changes. Against a server older than 0.19.0, submitting and voting pause until the server upgrades.
+- English stop words apply only to English patterns, in matching and in the "not an ad" check. Patterns in other languages keep every word.
+- The matcher saves its index under the data directory, in `.cache/text-matcher/`, and loads it at start when the patterns have not changed. With 50,000 patterns a start took 2.3 seconds from the saved index and 11.1 seconds to rebuild.
+
+### Fixed
+
+- The image no longer carries its own patched tar. Ubuntu's tar 1.35+dfsg-4ubuntu0.5 includes the fixes for CVE-2026-18477 and CVE-2026-18508, and the image build and the image check fail on an older tar.
+- Patterns in non-Latin scripts are sent to AdSieve as UTF-8. Before, each such character took 6 bytes, so a long pattern could exceed the server's 16 KB limit and be refused.
+
 ## [2.104.14] - 2026-12-07
 
 ### Added
@@ -281,7 +548,7 @@ release notes.
 - The instance ID. Receive and contribute makes a random private ID, which needs secret encryption. Settings shows it on demand, copies it, and accepts a pasted one to use the same identity on another instance. Pasting replaces the current ID, and the old one cannot be recovered unless you copied it. API tokens cannot read or set it. The server stores only a hash of it.
 - The server URL is a setting. The default is the public AdSieve server. It must use HTTPS, except for localhost and loopback addresses, and port 0 is rejected. API tokens cannot change it. Changing it downloads the patterns again, and changing the host discards votes and submissions that have not been sent. Patterns the new server does not list are removed at the next sync, except ones you protected or edited. MinusPod does not follow redirects from the AdSieve server, so the instance ID is only ever sent to the server you configured. Settings asks you to confirm a change.
 - Pattern Cleanup can review a chosen set. `POST /api/v1/patterns/cleanup/run` takes `patternIds` and reviews exactly those patterns, your own and AdSieve patterns you have edited. An unedited AdSieve pattern is refused with `not_edited`.
-- New and changed API fields and routes: `GET` and `PUT /api/v1/settings/community-sync`, `GET /api/v1/settings/community-sync/instance-id`, `POST /api/v1/community-patterns/sync`, `GET /api/v1/community-patterns/sync-status`, `POST /api/v1/community-patterns/submit`, `GET /api/v1/community-patterns/outbox`, `DELETE /api/v1/community-patterns/all`, `adsieveEditState` on patterns, `adsieveVoteOffer` in the corrections response and `patternServer` on the status routes. API tokens that send `serverUrl` or `instanceId` get a 403 with code `session_only_field`. See [AdSieve (Beta)](https://docs.minuspod.app/adsieve/) and the API reference.
+- New and changed API fields and routes: `GET` and `PUT /api/v1/settings/community-sync`, `GET /api/v1/settings/community-sync/instance-id`, `POST /api/v1/community-patterns/sync`, `GET /api/v1/community-patterns/sync-status`, `POST /api/v1/community-patterns/submit`, `GET /api/v1/community-patterns/outbox`, `DELETE /api/v1/community-patterns/all`, `adsieveEditState` on patterns, `adsieveVoteOffer` in the corrections response and `patternServer` on the status routes. API tokens that send `serverUrl` or `instanceId` get a 403 with code `session_only_field`. See [AdSieve (Beta)](https://minuspod.app/docs/adsieve/) and the API reference.
 - On the first start after the upgrade, MinusPod adds columns to the patterns table and a table for queued votes and submissions. It changes no existing pattern and loses nothing.
 - A **CPU threads** setting for local transcription, in Settings > Transcription. It sets how many threads faster-whisper uses on the CPU, from 0 to 64. 0 keeps the default of 4. More threads can be faster on a machine with more cores, and slower when those cores are busy. It has no effect on CUDA, Parakeet or a remote backend. `WHISPER_CPU_THREADS` seeds it, and the API field is `whisperCpuThreads` on `GET` and `PUT /api/v1/settings/ad-detection`. A change loads the model again on the next transcription.
 

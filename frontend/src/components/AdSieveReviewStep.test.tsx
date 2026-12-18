@@ -19,6 +19,9 @@ const mockRun = vi.fn();
 const mockStatus = vi.fn();
 const mockSuggestions = vi.fn();
 const mockApprove = vi.fn();
+const mockReject = vi.fn();
+const mockUndo = vi.fn();
+const mockGetPattern = vi.fn();
 const mockPreview = vi.fn();
 const mockSync = vi.fn();
 const poll = vi.hoisted(() => ({ ms: 20 }));
@@ -27,6 +30,7 @@ const mockSystem = vi.fn();
 vi.mock('../api/patterns', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api/patterns')>()),
   previewExportBundle: (...args: unknown[]) => mockPreview(...args),
+  getPattern: (...args: unknown[]) => mockGetPattern(...args),
 }));
 
 vi.mock('../hooks/useLlmEnabled', async () => (await import('../test/llmEnabled')).llmEnabledMock);
@@ -47,6 +51,8 @@ vi.mock('../api/patternCleanup', async (importOriginal) => ({
   getPatternCleanupStatus: (...a: unknown[]) => mockStatus(...a),
   getPatternCleanupSuggestions: (...a: unknown[]) => mockSuggestions(...a),
   approveCleanupSuggestion: (...a: unknown[]) => mockApprove(...a),
+  rejectCleanupSuggestion: (...a: unknown[]) => mockReject(...a),
+  undoCleanupSuggestion: (...a: unknown[]) => mockUndo(...a),
 }));
 
 const TEXT = 'This episode is brought to you by Acme. Go to acme.example slash show and use code SHOW.';
@@ -210,7 +216,7 @@ describe('AdSieveReviewStep', () => {
     mockSystem.mockResolvedValue({ patternServer: { holdUntil: '2999-01-01T12:00:00Z' } });
     renderStep();
     await userEvent.click(screen.getByRole('checkbox', { name: 'Send this pattern to AdSieve' }));
-    expect(await screen.findByText(/Patterns sent now wait in the send queue until the limit resets\./)).toBeDefined();
+    expect(await screen.findByText(/Patterns sent now wait in the send queue\./)).toBeDefined();
     expect(screen.getByRole('button', { name: 'Retry now' })).toBeDefined();
     expect((screen.getByRole('button', { name: 'Send 1 pattern' }) as HTMLButtonElement).disabled).toBe(false);
   });
@@ -230,7 +236,7 @@ describe('AdSieveReviewStep', () => {
     }) });
     for (const box of screen.getAllByRole('checkbox', { name: 'Send this pattern to AdSieve' })) await userEvent.click(box);
     await userEvent.click(screen.getByRole('button', { name: 'Send 2 patterns' }));
-    expect(await screen.findByText(/^1 pattern waiting in the send queue\. It goes out after /)).toBeDefined();
+    expect(await screen.findByText(/^1 pattern queued, sending after /)).toBeDefined();
     expect(screen.queryByText('Sent to AdSieve. Results appear here as they arrive.')).toBeNull();
     expect(screen.getByRole('button', { name: 'Retry now' })).toBeDefined();
     expect(screen.getByText('Too short.')).toBeDefined();
@@ -242,7 +248,7 @@ describe('AdSieveReviewStep', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: 'Send this pattern to AdSieve' }));
     await userEvent.click(screen.getByRole('button', { name: 'Send 1 pattern' }));
     expect(await screen.findByText(/^Sent to AdSieve\./)).toBeDefined();
-    expect(screen.queryByText(/waiting in the send queue/)).toBeNull();
+    expect(screen.queryByText(/queued, sending after/)).toBeNull();
   });
 
   it('explains a version pause and a rate limit and keeps Send off', async () => {
@@ -312,6 +318,64 @@ describe('AdSieveReviewStep', () => {
     });
     expect(screen.getByText('Already in AdSieve, counts as an upvote')).toBeDefined();
     expect(screen.getByText('check the sponsor')).toBeDefined();
+  });
+
+  const matched = { id: 3, band: 'duplicate' as const, communityId: 'cid-1', similarity: 0.973 };
+
+  it('names the AdSieve pattern a duplicate matched, with its text and similarity', async () => {
+    const synced = { id: 40, sponsor: 'Acme', source: 'community', community_id: 'cid-1' } as AdPattern;
+    mockGetPattern.mockResolvedValue(synced);
+    const onOpenPattern = vi.fn();
+    const excerpt = `${'Intro words. '.repeat(8).trim()}...`;
+    renderStep({
+      preview: preview({ dedupe: [{ ...matched, matchPatternId: 40, matchSponsor: 'Acme', matchExcerpt: excerpt }] }), onOpenPattern,
+    });
+    const match = await screen.findByTestId('dedupe-match');
+    expect(match.textContent).toContain('Matches Acme, 97% similar');
+    expect(match.textContent).toContain(`"${excerpt}"`);
+    expect(screen.getByText('Your pattern')).toBeDefined();
+    await userEvent.click(within(match).getByRole('button', { name: 'View pattern' }));
+    await waitFor(() => expect(onOpenPattern).toHaveBeenCalledWith(synced));
+    expect(mockGetPattern).toHaveBeenCalledWith(40);
+  });
+
+  it('shows the AdSieve id in a code span for a variant with no matched row details', async () => {
+    renderStep({ preview: preview({ dedupe: [{ ...matched, band: 'variant', communityId: 'cid-2', similarity: 0.8 }] }), onOpenPattern: vi.fn() });
+    const match = await screen.findByTestId('dedupe-match');
+    expect(within(match).getByText('cid-2').tagName).toBe('CODE');
+    expect(match.textContent).toContain('80% similar');
+    expect(within(match).queryByRole('button')).toBeNull();
+  });
+
+  async function sendWithResult(result: Record<string, unknown>) {
+    mockOutbox.mockResolvedValue({ items: [{
+      id: 11, kind: 'submit', patternId: 3, status: 'done', lastError: null, nextAttemptAt: null, result,
+    }] });
+    const user = userEvent.setup();
+    renderStep();
+    await user.click(screen.getByRole('checkbox', { name: 'Send this pattern to AdSieve' }));
+    await user.click(screen.getByRole('button', { name: 'Send 1 pattern' }));
+  }
+
+  it('lists the variants AdSieve dropped with plain reasons', async () => {
+    await sendWithResult({ result: 'created', dropped_variants: [
+      { side: 'intro', index: 0, reason: 'too_short' }, { side: 'outro', index: 2, reason: 'duplicate' },
+      { side: 'outro', index: 0, reason: 'no_overlap' }, { side: 'intro', index: 1, reason: 'no_words' },
+      { side: 'intro', index: 2, reason: 'too_few_words' },
+    ] });
+    const dropped = await screen.findByTestId('dropped-variants');
+    expect(within(dropped).getByText('5 variants not kept by AdSieve')).toBeDefined();
+    expect(within(dropped).getByText('Intro variant 1: It is too short to match on.')).toBeDefined();
+    expect(within(dropped).getByText('Outro variant 3: It is an exact copy of another variant.')).toBeDefined();
+    expect(within(dropped).getByText('Outro variant 1: It shares no words with the pattern text.')).toBeDefined();
+    expect(within(dropped).getByText('Intro variant 2: It has no words.')).toBeDefined();
+    expect(within(dropped).getByText('Intro variant 3: It has too few words.')).toBeDefined();
+  });
+
+  it('shows no dropped variants block when the list is empty', async () => {
+    await sendWithResult({ result: 'created', dropped_variants: [] });
+    expect(await screen.findByText('Published')).toBeDefined();
+    expect(screen.queryByTestId('dropped-variants')).toBeNull();
   });
 
   it('shows the result per pattern once it arrives', async () => {
@@ -546,6 +610,48 @@ describe('cleanup first', () => {
     await waitFor(() => expect(mockApprove).toHaveBeenCalledWith(9));
     await user.click(screen.getByRole('button', { name: 'Check again with the new text' }));
     expect(onRecheck).toHaveBeenCalled();
+  });
+
+  it('undoes an approved suggestion and checks again afterwards', async () => {
+    const suggestion = {
+      id: 9, runId: 5, patternId: 3, kind: 'trim', status: 'pending', confidence: 0.9, reasons: ['Cut the lead-in'],
+      payload: { text: 'Trimmed text' }, before: { textTemplate: TEXT, sponsor: 'Acme' }, applied: null,
+      createdAt: '2026-12-01T00:00:00Z', reviewedAt: null,
+    };
+    mockSuggestions.mockResolvedValueOnce([suggestion]).mockResolvedValue([]);
+    mockApprove.mockResolvedValue({ ...suggestion, status: 'approved' });
+    mockUndo.mockResolvedValue({ ...suggestion, status: 'undone' });
+    const onRecheck = vi.fn();
+    const user = userEvent.setup();
+    renderStep({ onRecheck });
+    await user.click(screen.getByRole('button', { name: 'Review with cleanup first' }));
+    await screen.findByTestId('cleanup-suggestion-9');
+    await user.click(screen.getByRole('button', { name: 'Approve' }));
+    await user.click(await screen.findByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(mockUndo).toHaveBeenCalledWith(9));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull());
+    expect(screen.getByTestId('cleanup-suggestion-9').textContent).toContain('Undone');
+    await user.click(screen.getByRole('button', { name: 'Check again with the new text' }));
+    expect(onRecheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the decided message and no list once every suggestion is rejected', async () => {
+    const suggestion = {
+      id: 9, runId: 5, patternId: 3, kind: 'trim', status: 'pending', confidence: 0.9, reasons: ['Cut the lead-in'],
+      payload: { text: 'Trimmed text' }, before: { textTemplate: TEXT, sponsor: 'Acme' }, applied: null,
+      createdAt: '2026-12-01T00:00:00Z', reviewedAt: null,
+    };
+    mockSuggestions.mockResolvedValueOnce([suggestion]).mockResolvedValue([]);
+    mockReject.mockResolvedValue({ ...suggestion, status: 'rejected' });
+    const user = userEvent.setup();
+    renderStep();
+    await user.click(screen.getByRole('button', { name: 'Review with cleanup first' }));
+    await screen.findByTestId('cleanup-suggestion-9');
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(await screen.findByText('Suggestions decided.')).toBeDefined();
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(screen.queryByTestId('cleanup-suggestion-9')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check again with the new text' })).toBeDefined();
   });
 
   it('blocks submission until cleanup changes have been checked again', async () => {
@@ -1144,5 +1250,16 @@ describe('review refresh ordering', () => {
     await act(async () => finish(preview()));
     expect(onPreview).not.toHaveBeenCalled();
     expect(result.current.refreshing).toBe(false);
+  });
+
+  it('omits the static Share at label when only one tier is allowed', () => {
+    renderStep({
+      preview: preview({
+        tiers: [{ id: 3, allowed: ['all'], narrowest: 'all' }],
+        submissions: [submissionEntry(3, 'all', body())],
+      }),
+    });
+    expect(screen.queryByText('Share at')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Edit sponsor' })).toBeDefined();
   });
 });

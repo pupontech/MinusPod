@@ -9,10 +9,14 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from itertools import accumulate, pairwise
 
-from config import (CORRECTION_MATCH_MIN_COVERAGE, CUE_MATCH_STAGE, HOLD_REASON_CUE_LOW_CONFIDENCE,
-                    HOLD_REASON_CUE_TEMPLATE_UNPROVEN, HOLD_REASON_NO_CUE, MERGE_GAP_THRESHOLD,
-                    REVIEWER_HOLD_REASONS, pass2_may_release,
+from config import (AD_CATEGORIES, CORRECTION_MATCH_MIN_COVERAGE, CUE_MATCH_STAGE,
+                    DESCRIPTION_CHAPTER_STAGE, EDGE_TOLERANCE,
+                    HOLD_REASON_CUE_LOW_CONFIDENCE, HOLD_REASON_CUE_TEMPLATE_UNPROVEN, HOLD_REASON_NO_CUE,
+                    HOLD_REASON_REVIEWER_REJECT_CONFLICT,
+                    MERGE_GAP_THRESHOLD, RECUT_PRESERVED_HOLD_REASONS, REPEAT_STAGE, SEGMENT_CATEGORIES,
+                    finite_number, measured_evidence, pass2_may_release,
                     is_keep_like, is_pending_review, repair_segment_category)
+from utils.community_tags import PATTERN_SOURCE_LOCAL, PATTERN_SOURCE_SPONSORBLOCK
 from utils.constants import EpisodeStatus
 from utils.correction_guard import MIN_CORRECTION_SPAN_S
 from utils.time import overlap_ratio
@@ -33,7 +37,8 @@ SILENT_ABSORBED_SPANS = 'silent_absorbed_spans'
 DAI_PROBE_LEAD_S = 0.5
 DAI_PROBE_REF_S = 4.0
 
-EDGE_TOLERANCE = 0.05
+NO_AUDIO_CORROBORATION = 'none'
+
 COVERAGE_GAP_TOLERANCE = 3.0
 
 
@@ -48,15 +53,15 @@ def invalidate_tail_provenance(marker: dict, new_end: float) -> None:
         marker.pop('tail_splice_snap', None)
 
 
-def finite_number(value) -> float | None:
-    """Value as a finite float, or None when it is not one."""
-    if isinstance(value, bool):  # float(True) == 1.0, not a timestamp
-        return None
-    try:
-        number = float(value)
-    except (OverflowError, TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
+def is_sponsorblock_marker(marker: dict | None) -> bool:
+    """True for a marker the SponsorBlock lookup produced."""
+    marker = marker or {}
+    return marker.get('source') == 'sponsorblock' or marker.get('detection_stage') == 'sponsorblock'
+
+
+def learned_pattern_source(marker: dict | None) -> str:
+    """The ad_patterns.source for a pattern learned from this marker."""
+    return PATTERN_SOURCE_SPONSORBLOCK if is_sponsorblock_marker(marker) else PATTERN_SOURCE_LOCAL
 
 
 def positive_duration(value) -> float | None:
@@ -186,20 +191,35 @@ def auto_confirm_releases(corr: dict, hold_reason) -> bool:
     return bool(corr.get('auto_filed')) and corr.get('hold_reason') == hold_reason
 
 
+def user_confirms(confirmed: list[dict] | None) -> list[dict]:
+    """The confirms and boundary adjustments a user filed, without pass-2 auto-filed ones."""
+    return [c for c in confirmed or [] if not c.get('auto_filed')]
+
+
 def explicit_override(marker: dict, confirmed: list[dict]) -> bool:
     """Whether a user (not auto-filed) confirm or boundary adjustment covers the marker."""
-    return covering_confirm(marker['start'], marker['end'], confirmed,
-                            where=lambda c: not c.get('auto_filed')) is not None
+    return covering_confirm(marker['start'], marker['end'], user_confirms(confirmed)) is not None
+
+
+def _reject_released_by_pass2(marker: dict, confirmed: list[dict]) -> bool:
+    """Whether this reject was a hold that pass 2 corroborated and its auto-filed confirm released.
+
+    A hold closed before the release applied was never cut, so its reject stands."""
+    return (bool(marker.get('pass2_corroborated')) and not is_auto_closed(marker)
+            and covering_confirm(
+                marker['start'], marker['end'], confirmed, prefer_confirmed_span=True,
+                where=lambda c: auto_confirm_releases(c, HOLD_REASON_REVIEWER_REJECT_CONFLICT)) is not None)
 
 
 def reviewer_reject_stands(marker: dict, confirmed: list[dict]) -> bool:
-    """Whether a reviewer reject survives: only a user confirm or adjustment lifts it."""
-    return is_reviewer_rejected(marker) and not explicit_override(marker, confirmed)
+    """Whether a reviewer reject survives: a user confirm or adjustment lifts it, or the pass-2 release of its hold."""
+    return (is_reviewer_rejected(marker) and not explicit_override(marker, confirmed)
+            and not _reject_released_by_pass2(marker, confirmed))
 
 
 def reject_barriers(markers: list[dict], confirmed: list[dict]) -> list[dict]:
     """Standing reviewer-reject spans minus every user (not auto-filed) confirm or adjustment interval."""
-    user = [(c.get('confirmed_span') or c) for c in confirmed or [] if not c.get('auto_filed')]
+    user = [(c.get('confirmed_span') or c) for c in user_confirms(confirmed)]
     rejects = [m for m in markers or [] if reviewer_reject_stands(m, confirmed)]
     return [{'start': lo, 'end': hi} for r in rejects
             for lo, hi in subtract_spans([(r['start'], r['end'])],
@@ -259,11 +279,11 @@ def finalize_holds(markers, corrections, hold_for_review: bool, tag: str = '') -
     return closed
 
 
-def reviewer_hold_stands(marker: dict, confirmed: list[dict]) -> bool:
-    """Whether a pending or closed reviewer hold survives a recut."""
+def recut_hold_stands(marker: dict, confirmed: list[dict]) -> bool:
+    """Whether a pending or closed reviewer or cut-share hold survives a recut."""
     reason = stored_hold_reason(marker)
     if (reason is None or marker.get('was_cut')
-            or reason not in REVIEWER_HOLD_REASONS or explicit_override(marker, confirmed)):
+            or reason not in RECUT_PRESERVED_HOLD_REASONS or explicit_override(marker, confirmed)):
         return False
     return not (pass2_may_release({**marker, 'hold_reason': reason}) and covering_confirm(
         marker['start'], marker['end'], confirmed,
@@ -640,9 +660,14 @@ COARSE_MEMBER_STAGES = frozenset({
     'keep_content',
 })
 
+# Heuristic roll guesses: their far edge is an estimate, so they are no independent evidence of a span.
+ROLL_GUESS_STAGES = frozenset({'heuristic_preroll', 'heuristic_postroll'})
+
 MERGED_MEMBER_SPANS = 'merged_member_spans'
 # The marker's or member's own text-pattern span has an edge no phrase placed.
 PATTERN_EDGE_UNPLACED = 'pattern_edge_unplaced'
+# A text-pattern span that is only the matched phrase: 'start' or 'end' names the edge nothing placed.
+PATTERN_OPEN_EDGE = 'pattern_open_edge'
 # Some folded member had an unplaced edge; survives every merge.
 HAS_UNPLACED_PATTERN_MEMBER = 'has_unplaced_pattern_member'
 # Stages whose member spans name the pattern that produced them.
@@ -654,7 +679,7 @@ MERGED_STAGES = 'merged_stages'
 _MEMBER_FIELDS = ('confidence', 'precise_start', 'precise_end',
                   'fingerprint_match_start', 'fingerprint_match_end',
                   'fingerprint_similarity', 'fingerprint_coverage',
-                  'span_estimated', PATTERN_EDGE_UNPLACED, 'pattern_id', 'sponsor', 'category')
+                  'span_estimated', PATTERN_EDGE_UNPLACED, PATTERN_OPEN_EDGE, 'pattern_id', 'sponsor', 'category')
 
 # Stages measured from audio or matched transcript text, not proposed by a model.
 # dai_differential is not one: a cross-fetch diff earns KeepDifferentialOverride
@@ -678,6 +703,20 @@ def _protected_bounds(marker: dict) -> tuple[float | None, float | None]:
     if marker.get('detection_stage') not in UNPROTECTED_MEMBER_STAGES:
         return marker['start'], marker['end']
     return None, None
+
+
+def drop_closed_open_edge(marker: dict) -> None:
+    """Clear PATTERN_OPEN_EDGE once a merge moved that edge past the matched phrase."""
+    edge = marker.get(PATTERN_OPEN_EDGE)
+    if not edge:
+        return
+    phrase = finite_number(marker.get('text_start' if edge == 'start' else 'text_end'))
+    value = finite_number(marker.get(edge))
+    if phrase is None or value is None:
+        return
+    moved = phrase - value if edge == 'start' else value - phrase
+    if moved > EDGE_TOLERANCE:
+        marker.pop(PATTERN_OPEN_EDGE)
 
 
 def estimated_text_bounds(marker: dict) -> tuple[float, float] | None:
@@ -812,6 +851,8 @@ def member_spans(marker: dict) -> list[dict]:
         member['span_estimated'] = True
     if stage == 'text_pattern' and marker.get(PATTERN_EDGE_UNPLACED):
         member[PATTERN_EDGE_UNPLACED] = True
+    if stage == 'text_pattern' and marker.get(PATTERN_OPEN_EDGE):
+        member[PATTERN_OPEN_EDGE] = marker[PATTERN_OPEN_EDGE]
     # Labels let pattern learning tell a self-promo intro from the sponsor read after it.
     sponsor = marker.get('sponsor')
     if isinstance(sponsor, str) and sponsor.strip():
@@ -1110,6 +1151,32 @@ def merge_runs(spans, gap: float = 0.0, joins=None) -> list[list[float]]:
     return runs
 
 
+def covered_seconds(spans, lo: float, hi: float) -> float:
+    """Seconds of [lo, hi] the union of (start, end) spans covers."""
+    return sum(b - a for a, b in merge_runs(
+        (max(a, lo), min(b, hi)) for a, b in spans if min(b, hi) > max(a, lo)))
+
+
+def is_deliberate_cut(ad: dict) -> bool:
+    """True for a cut the operator asked for: a description chapter or a non-ad show segment."""
+    category = ad.get('category')
+    return (ad.get('detection_stage') == DESCRIPTION_CHAPTER_STAGE
+            or (category in SEGMENT_CATEGORIES and category not in AD_CATEGORIES))
+
+
+def has_independent_evidence(ad: dict) -> bool:
+    """True when something other than a model's say-so backs the cut."""
+    validation = ad.get('validation') or {}
+    return bool(
+        validation.get('user_confirmed')
+        or measured_evidence(ad)
+        or ad.get('corroborated_by')
+        or (validation.get('audio_corroboration') or NO_AUDIO_CORROBORATION) != NO_AUDIO_CORROBORATION
+        or is_sponsorblock_marker(ad)
+        or ad.get('detection_stage') in ('dai_differential', REPEAT_STAGE)
+        or dai_core_spans(ad))
+
+
 def subtract_spans(pieces, spans):
     """Remove each (start, end) in spans from the (lo, hi) pieces."""
     for start, end in spans:
@@ -1147,9 +1214,28 @@ def note_fold(target: dict, other: dict) -> None:
         note_merged_members(target, other)
 
 
+def _pre_block_bounds(ad: dict) -> tuple[float, float]:
+    """The marker's edges before a cue block moved or extended them; an edge edited since stays as is."""
+    lo, hi = ad['start'], ad['end']
+    record = (ad.get('cue_snap') or {}).get('start')
+    if isinstance(record, dict) and record.get('block_anchor'):
+        original = record.get('original')
+        shift = record.get('shift_seconds')
+        if (original is not None and shift is not None
+                and abs(lo - (original + shift)) <= EDGE_TOLERANCE):
+            lo = max(lo, original)
+    block = ad.get('cue_block')
+    if isinstance(block, dict):
+        original, extended = block.get('original_end'), block.get('extended_end')
+        if (original is not None and extended is not None
+                and abs(hi - extended) <= EDGE_TOLERANCE):
+            hi = min(hi, original)
+    return (lo, hi) if hi > lo else (ad['start'], ad['end'])
+
+
 def learning_bounds(ad: dict) -> tuple[float, float]:
-    """The measured extent: the bounds minus absorbed silence at either edge."""
-    start, end = ad['start'], ad['end']
+    """The measured extent: the pre-block bounds minus absorbed silence at either edge."""
+    start, end = _pre_block_bounds(ad)
     spans = silent_absorbed_spans(ad)
     lo, hi = start, end
     for a, b in sorted(spans):
@@ -1159,6 +1245,12 @@ def learning_bounds(ad: dict) -> tuple[float, float]:
         if b >= hi - EDGE_TOLERANCE and a < hi:
             hi = a
     return (lo, hi) if hi > lo else (start, end)
+
+
+def is_roll_guess(ad: dict) -> bool:
+    """True when every stage behind a marker is a heuristic pre- or post-roll guess."""
+    stages = {m.get('stage') for m in member_spans(ad)} or {ad.get('detection_stage')}
+    return stages <= ROLL_GUESS_STAGES
 
 
 def carve_fragment(parent: dict, start: float, end: float) -> dict:

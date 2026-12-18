@@ -27,6 +27,7 @@ from utils.constants import EpisodeStatus
 from utils.episode_paths import episode_public_url
 import episode_runs
 from api.episodes import common
+from youtube import sponsorblock_vote as sbv
 
 logger = logging.getLogger('podcast.api')
 
@@ -113,7 +114,8 @@ def list_episodes(slug):
             sort_by=sort_by, sort_dir=sort_dir, search=search, selection=selection)
     else:
         episodes, total = db.get_episodes(slug, status=status, limit=query_limit, offset=offset,
-                                          sort_by=sort_by, sort_dir=sort_dir, search=search, selection=selection)
+                                          sort_by=sort_by, sort_dir=sort_dir, search=search, selection=selection,
+                                          with_transcript_flag=True)
 
     # One batched lookup for the whole page rather than one query per row.
     job_states = db.get_episode_job_states([ep['episode_id'] for ep in episodes])
@@ -169,7 +171,8 @@ def _filtered_episodes(db, slug, podcast, *, limit, offset, sort_by, sort_dir,
     page = matched[offset:offset + limit]
     if selection:
         return page, total
-    full, _ = db.get_episodes(slug, limit=None, episode_ids=[ep['episode_id'] for ep in page])
+    full, _ = db.get_episodes(slug, limit=None, episode_ids=[ep['episode_id'] for ep in page],
+                            with_transcript_flag=True)
     by_id = {ep['episode_id']: ep for ep in full}
     return [by_id[ep['episode_id']] for ep in page if ep['episode_id'] in by_id], total
 
@@ -233,6 +236,7 @@ def _sponsorblock_json(ep):
         'note': ep.get('sb_note'),
         'lastError': redact_error(ep.get('sb_last_error')),
         'submissions': load_json_list(ep.get('sb_submissions')),
+        'votes': sbv.votes_cast(ep),
     }
 
 
@@ -310,10 +314,19 @@ def _episode_base_json(ep, *, slug=None, is_local=False, is_youtube=False, stora
         'approvalPendingAt': ep.get('approval_pending_at'),
         'approvedAt': ep.get('approved_at'),
         **_filter_flags(ep, filters),
-        'passthroughEnabled': bool(ep.get('passthrough_enabled')),
+        'passthroughEnabled': ep.get('passthrough_enabled') == 1,
+        'processedMode': ep.get('processed_mode'),
+        # Only list queries compute it; absent keeps the key out so clients treat it as unknown.
+        **({'transcriptAvailable': bool(ep['transcript_available'])}
+           if 'transcript_available' in ep else {}),
         # Stable Process/Reprocess eligibility: a completed episode that is
         # queued again reverts to 'pending', so status alone flips the label.
         'hasBeenProcessed': bool(ep.get('has_been_processed')),
+        # Retention or Delete reset a processed episode and cleared both files; a local
+        # re-upload under the same id is discovered again but has its original back.
+        'audioRemoved': (ep['status'] == EpisodeStatus.DISCOVERED
+                         and bool(ep.get('has_been_processed'))
+                         and not ep.get('processed_file') and not ep.get('original_file')),
         'sponsorBlock': _sponsorblock_json(ep) if is_youtube else None,
         'rating': common.rating_json(ep),
     }
@@ -377,8 +390,15 @@ def get_episode(slug, episode_id):
         except (json.JSONDecodeError, TypeError, KeyError):
             pass
 
-    add_pattern_audio_state(
-        db, [*ad_markers, *rejected_ad_markers, *pending_review_markers, *kept_markers], 'pattern_id')
+    all_buckets = [*ad_markers, *rejected_ad_markers, *pending_review_markers, *kept_markers]
+    sb_markers = [m for m in all_buckets if sbv.has_sb_uuid(m)] if is_youtube_feed(podcast) else []
+    if sb_markers:
+        own, votes = sbv.own_uuids(episode), sbv.votes_cast(episode)
+        for marker in sb_markers:
+            marker['sbVote'] = votes.get(marker['sb_uuid'])
+            marker['sbOwn'] = marker['sb_uuid'] in own
+
+    add_pattern_audio_state(db, all_buckets, 'pattern_id')
 
     # Cross-fetch differential result (Layer 3); null until a differential
     # run has stored one.
@@ -401,6 +421,9 @@ def get_episode(slug, episode_id):
         block_reason = common.sponsorblock_block_reason(db, podcast, episode)
         base['sponsorBlock']['submitAllowed'] = block_reason is None
         base['sponsorBlock']['submitBlockReason'] = block_reason
+        vote_reason = sbv.eligibility(db, episode)
+        base['sponsorBlock']['voteAllowed'] = vote_reason is None
+        base['sponsorBlock']['voteBlockReason'] = vote_reason
     # Separate from description: the local-episode editor round-trips that
     # field, and the block must never be written back (#720).
     base['chapterNotes'] = (format_chapter_block(episode.get('chapters_json'))
@@ -489,7 +512,7 @@ def get_episode(slug, episode_id):
         'upstreamTranscript': upstream_transcript,
         'spliceCalibration': splice_calibration,
         'transcript': episode.get('transcript_text'),
-        'transcriptAvailable': bool(episode.get('transcript_text')),
+        'transcriptAvailable': bool(episode.get('transcript_text')) and episode.get('transcript_source') != 'upstream',
         'originalTranscriptAvailable': bool(episode.get('has_original_transcript')),
         'transcriptVttAvailable': transcript_vtt_available,
         'transcriptSource': (episode.get('transcript_source')

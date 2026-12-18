@@ -271,7 +271,7 @@ class PatternMixin:
         return {row['id']: _row_with_category(dict(row)) for row in cursor.fetchall()}
 
     def find_pattern_by_text(self, text_template: str, podcast_id: str = None) -> dict | None:
-        """Find an existing own (local or imported) pattern with the same text_template (for deduplication)."""
+        """Find an existing own (local, imported or sponsorblock) pattern with the same text_template (for deduplication)."""
         conn = self.get_connection()
         if podcast_id:
             cursor = conn.execute(
@@ -445,7 +445,7 @@ class PatternMixin:
         return [dict(r) for r in rows]
 
     def get_patterns_by_source(self, source: str, active_only: bool = True) -> list[dict]:
-        """List ad patterns filtered by source ('local'|'community'|'imported')."""
+        """List ad patterns filtered by source ('local'|'community'|'imported'|'sponsorblock')."""
         conn = self.get_connection()
         query = "SELECT * FROM ad_patterns WHERE source = ?"
         params: list = [source]
@@ -610,13 +610,15 @@ class PatternMixin:
             """INSERT INTO pattern_corrections
                (pattern_id, episode_id, podcast_title, episode_title, correction_type,
                 original_bounds, corrected_bounds, text_snippet, sponsor_id, podcast_id,
-                source_hold_reason, origin, hold_id, addressing_mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                source_hold_reason, origin, hold_id, addressing_mode, audio_duration)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       (SELECT original_duration FROM episodes
+                        WHERE podcast_id = ? AND episode_id = ? AND original_duration > 0))""",
             (pattern_id, episode_id, podcast_title, episode_title, correction_type,
              json.dumps(original_bounds) if original_bounds else None,
              json.dumps(corrected_bounds) if corrected_bounds else None,
              text_snippet, sponsor_id, podcast_id, source_hold_reason, origin, hold_id,
-             addressing_mode)
+             addressing_mode, podcast_id, episode_id)
         )
         conn.commit()
         return cursor.lastrowid
@@ -863,6 +865,15 @@ class PatternMixin:
             )
             return 'deleted'
 
+    def delete_episode_correction(self, podcast_id: int, episode_id: str, correction_id: int) -> bool:
+        """Delete one correction row scoped to its feed and episode; False when none matched."""
+        with self.transaction(immediate=True) as conn:
+            cursor = conn.execute(
+                "DELETE FROM pattern_corrections WHERE id = ? AND podcast_id = ? AND episode_id = ?",
+                (correction_id, podcast_id, episode_id),
+            )
+            return cursor.rowcount == 1
+
     def bulk_assign_unresolved_corrections(self, correction_ids: list[int], slug: str) -> str:
         """Assign unresolved corrections only when one feed proves every episode."""
         placeholders = ','.join('?' for _ in correction_ids)
@@ -997,7 +1008,7 @@ class PatternMixin:
         conn = self.get_connection()
         cursor = conn.execute(
             """SELECT correction_type, original_bounds, corrected_bounds,
-                      origin, source_hold_reason, hold_id
+                      origin, source_hold_reason, hold_id, audio_duration
                FROM pattern_corrections
                WHERE podcast_id = ? AND episode_id = ?
                  AND correction_type IN ('confirm', 'boundary_adjustment')
@@ -1015,6 +1026,8 @@ class PatternMixin:
                 if confirmed_span:
                     bounds['confirmed_span'] = confirmed_span
                 bounds['correction_type'] = row['correction_type']
+                if row['audio_duration'] is not None:
+                    bounds['audio_duration'] = row['audio_duration']
                 if row['origin'] == CORRECTION_ORIGIN_AUTO_PASS2:
                     bounds['auto_filed'] = True
                     if row['source_hold_reason']:

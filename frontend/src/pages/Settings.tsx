@@ -14,7 +14,7 @@ import { getErrorMessage } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { SkeletonRows } from '../components/Skeleton';
 import type { AffectedRunsAction, BadgePosition, EpisodeLogLevel, LowAdYieldAction, LlmProvider, ModelPricingOverride, ProviderSlot, SystemStatus, WhisperBackend, WhisperApiConfig, UpdateSettingsPayload, Settings as SettingsShape } from '../api/types';
-import { AUTO_PROCESS_WINDOW, LLM_PROVIDERS, SAME_AS_PASS, SLOT_PRIMARY, SLOT_SECONDARY } from '../api/types';
+import { AUTO_PROCESS_WINDOW, FEED_ADD_BACKFILL, LLM_PROVIDERS, LLM_PROVIDER_LABELS, SAME_AS_PASS, SLOT_PRIMARY, SLOT_SECONDARY } from '../api/types';
 
 import SystemStatusSection from './settings/SystemStatusSection';
 import StorageRetentionSection from './settings/StorageRetentionSection';
@@ -29,6 +29,8 @@ import AppearanceSection from './settings/AppearanceSection';
 import DateTimeSection from './settings/DateTimeSection';
 import PodcastIndexSection from './settings/PodcastIndexSection';
 import YouTubeSection from './settings/YouTubeSection';
+import GpodderSyncSection from './settings/GpodderSyncSection';
+import AudiobookshelfSyncSection from './settings/AudiobookshelfSyncSection';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import LLMProviderSection from './settings/LLMProviderSection';
 import { ACCOUNT_PREFLIGHT_DEBOUNCE_MS, accountChangeNote, affectedRunsKey, cancelRunIds } from './settings/accountSwitch';
@@ -80,7 +82,7 @@ import OutboundRequestsSection from './settings/OutboundRequestsSection';
 import SearchableSectionGroup from '../components/SearchableSectionGroup';
 import { useSettingsSearch } from '../context/SettingsSearchContext';
 import { SettingsSectionTargetContext } from '../context/SettingsSectionTargetContext';
-import { reconcileStageSlotsForSecondaryToggle } from './settings/settingsUtils';
+import { describeReviewRoute, reconcileStageSlotsForSecondaryToggle } from './settings/settingsUtils';
 import { btnLg, btnPrimary, touchTarget } from '../components/buttonStyles';
 import { focusRing } from '../components/fieldStyles';
 import { limitsOf } from '../utils/settingLimits';
@@ -88,6 +90,7 @@ import { pageHeader, pageTitle, pageDescription } from '../components/pageStyles
 import { apiUrl, uiUrl } from '../urlPrefix';
 import { IS_DEMO } from '../demo/flag';
 import { isLlmEnabled } from '../hooks/useLlmEnabled';
+import { reviewerCanRun } from '../hooks/reviewerRecommended';
 
 // External doc links stay link-styled so they read as clickable; touchTarget keeps the phone hit box.
 const docsLink = `${touchTarget} gap-1 text-sm text-primary hover:underline whitespace-nowrap ${focusRing}`;
@@ -223,7 +226,7 @@ function Settings() {
     : { href: apiUrl('/docs'), target: '_blank', rel: 'noopener noreferrer' };
   const queryClient = useQueryClient();
   const location = useLocation();
-  const { isPasswordSet, setupAccess, logout, refreshStatus } = useAuth();
+  const { isPasswordSet, setupAccess, setupTokenSource, logout, refreshStatus } = useAuth();
 
   const [systemPrompt, setSystemPrompt] = useState('');
   const [verificationPrompt, setVerificationPrompt] = useState('');
@@ -263,6 +266,7 @@ function Settings() {
     snapConfidence: 0.8,
     snapLeadSeconds: 10,
     snapLagSeconds: 4,
+    blockReachSeconds: 0,
     captureMinSeconds: 0.2,
     captureMaxSeconds: 10,
     captureMaxIntroSeconds: 60,
@@ -306,6 +310,7 @@ function Settings() {
   const [whisperModel, setWhisperModel] = useState('');
   const [autoProcessEnabled, setAutoProcessEnabled] = useState(false);
   const [autoProcessMaxAgeHours, setAutoProcessMaxAgeHours] = useState<number>(AUTO_PROCESS_WINDOW.default);
+  const [feedAddBackfillCount, setFeedAddBackfillCount] = useState<number>(FEED_ADD_BACKFILL.default);
   const [maxFeedEpisodes, setMaxFeedEpisodes] = useState(0);
   const [podpingEnabled, setPodpingEnabled] = useState(false);
   const [rssRefreshIntervalMinutes, setRssRefreshIntervalMinutes] = useState(15);
@@ -315,6 +320,9 @@ function Settings() {
   const [onlyExposeProcessedDefault, setOnlyExposeProcessedDefault] = useState(false);
   const [feedItunesBlock, setFeedItunesBlock] = useState(true);
   const [requireManualApprovalDefault, setRequireManualApprovalDefault] = useState(false);
+  const [preciseCutEdges, setPreciseCutEdges] = useState(false);
+  const [cutEdgePauseDropDb, setCutEdgePauseDropDb] = useState(15);
+  const [cutEdgeCrossfadeMs, setCutEdgeCrossfadeMs] = useState(40);
   const [heldWidenSeconds, setHeldWidenSeconds] = useState(0);
   const [whatsNewOnUpgrade, setWhatsNewOnUpgrade] = useState(true);
   const [artworkWatermarkEnabled, setArtworkWatermarkEnabled] = useState(false);
@@ -338,6 +346,8 @@ function Settings() {
   const [chaptersEnabled, setChaptersEnabled] = useState(false);
   const [chaptersInNotes, setChaptersInNotes] = useState(false);
   const [reviewLinksInNotes, setReviewLinksInNotes] = useState(false);
+  const [processingSummaryInNotes, setProcessingSummaryInNotes] = useState(false);
+  const [usePublisherAssets, setUsePublisherAssets] = useState(false);
   const [adChaptersIncludeHeld, setAdChaptersIncludeHeld] = useState(false);
   const [adChapterTitleFormat, setAdChapterTitleFormat] = useState('Ad: {label}');
   const [adChapterHeldTitleFormat, setAdChapterHeldTitleFormat] = useState('Possible ad: {label}');
@@ -351,6 +361,7 @@ function Settings() {
   const [maxAdDurationSeconds, setMaxAdDurationSeconds] = useState(300);
   const [maxAdDurationConfirmedSeconds, setMaxAdDurationConfirmedSeconds] = useState(900);
   const [maxLlmWindowAdSeconds, setMaxLlmWindowAdSeconds] = useState(420);
+  const [maxUncorroboratedCutShare, setMaxUncorroboratedCutShare] = useState(50);
   const [verificationMissHoldMinConfidence, setVerificationMissHoldMinConfidence] = useState(0.6);
   const [verificationMissAutocutMinConfidence, setVerificationMissAutocutMinConfidence] = useState(0);
   const [learningMinConfidence, setLearningMinConfidence] = useState(0.85);
@@ -363,6 +374,7 @@ function Settings() {
   const [spliceVetoEnabled, setSpliceVetoEnabled] = useState(true);
   const [audioAnalysisEnabled, setAudioAnalysisEnabled] = useState(true);
   const [spliceEvidenceEnabled, setSpliceEvidenceEnabled] = useState(true);
+  const [vadGapCutSpeechlessAdjacent, setVadGapCutSpeechlessAdjacent] = useState(false);
   const [transcriptDifferentialEnabled, setTranscriptDifferentialEnabled] = useState(true);
   // Neutral placeholder (cast); replaced by hydration before the form renders.
   const [llmProvider, setLlmProvider] = useState<LlmProvider>('' as LlmProvider);
@@ -433,7 +445,7 @@ function Settings() {
   const [whisperLanguage, setWhisperLanguage] = useState('');
   const [whisperComputeType, setWhisperComputeType] = useState('');
   const [whisperDevice, setWhisperDevice] = useState('');
-  const [localModelIdleUnloadSeconds, setLocalModelIdleUnloadSeconds] = useState(300);
+  const [localModelIdleUnloadSeconds, setLocalModelIdleUnloadSeconds] = useState(1800);
   const [transcribeMaxChunkSeconds, setTranscribeMaxChunkSeconds] = useState(600);
   const [transcribeConcurrentChunks, setTranscribeConcurrentChunks] = useState(4);
   const [transcribeChunkOverlapSeconds, setTranscribeChunkOverlapSeconds] = useState(30);
@@ -1005,7 +1017,7 @@ function Settings() {
     { key: 'whisperLanguage', kind: 'str', useDefault: true, value: whisperLanguage, set: setWhisperLanguage },
     { key: 'whisperDevice', kind: 'str', useDefault: true, value: whisperDevice, set: setWhisperDevice },
     { key: 'whisperComputeType', kind: 'str', useDefault: true, value: whisperComputeType, set: setWhisperComputeType },
-    { key: 'localModelIdleUnloadSeconds', kind: 'val', useDefault: true, literal: 300, value: localModelIdleUnloadSeconds, set: setLocalModelIdleUnloadSeconds },
+    { key: 'localModelIdleUnloadSeconds', kind: 'val', useDefault: true, literal: 1800, value: localModelIdleUnloadSeconds, set: setLocalModelIdleUnloadSeconds },
     { key: 'transcribeMaxChunkSeconds', kind: 'val', useDefault: true, literal: 600, value: transcribeMaxChunkSeconds, set: setTranscribeMaxChunkSeconds },
     { key: 'transcribeConcurrentChunks', kind: 'val', useDefault: true, literal: 4, value: transcribeConcurrentChunks, set: setTranscribeConcurrentChunks },
     { key: 'gpuTranscribeMaxConcurrent', kind: 'val', useDefault: true, literal: 1, value: gpuTranscribeMaxConcurrent, set: setGpuTranscribeMaxConcurrent },
@@ -1035,9 +1047,13 @@ function Settings() {
     // Global behavior / output toggles
     { key: 'autoProcessEnabled', kind: 'val', useDefault: true, value: autoProcessEnabled, set: setAutoProcessEnabled },
     { key: 'autoProcessMaxAgeHours', kind: 'val', useDefault: true, literal: AUTO_PROCESS_WINDOW.default, value: autoProcessMaxAgeHours, set: setAutoProcessMaxAgeHours },
+    { key: 'feedAddBackfillCount', kind: 'val', useDefault: true, literal: FEED_ADD_BACKFILL.default, value: feedAddBackfillCount, set: setFeedAddBackfillCount },
     { key: 'onlyExposeProcessedDefault', kind: 'val', useDefault: true, value: onlyExposeProcessedDefault, set: setOnlyExposeProcessedDefault },
     { key: 'feedItunesBlock', kind: 'val', useDefault: true, value: feedItunesBlock, set: setFeedItunesBlock },
     { key: 'requireManualApprovalDefault', kind: 'val', literal: false, value: requireManualApprovalDefault, set: setRequireManualApprovalDefault },
+    { key: 'preciseCutEdges', kind: 'val', useDefault: true, literal: false, value: preciseCutEdges, set: setPreciseCutEdges },
+    { key: 'cutEdgePauseDropDb', kind: 'val', useDefault: true, literal: 15, value: cutEdgePauseDropDb, set: setCutEdgePauseDropDb },
+    { key: 'cutEdgeCrossfadeMs', kind: 'val', useDefault: true, literal: 40, value: cutEdgeCrossfadeMs, set: setCutEdgeCrossfadeMs },
     { key: 'heldWidenSeconds', kind: 'val', useDefault: true, literal: 0, value: heldWidenSeconds, set: setHeldWidenSeconds },
     { key: 'whatsNewOnUpgrade', kind: 'val', literal: true, value: whatsNewOnUpgrade, set: setWhatsNewOnUpgrade },
     { key: 'artworkWatermarkEnabled', kind: 'val', useDefault: true, value: artworkWatermarkEnabled, set: setArtworkWatermarkEnabled },
@@ -1049,6 +1065,8 @@ function Settings() {
     { key: 'chaptersEnabled', kind: 'val', useDefault: true, value: chaptersEnabled, set: setChaptersEnabled },
     { key: 'chaptersInNotes', kind: 'val', useDefault: true, value: chaptersInNotes, set: setChaptersInNotes },
     { key: 'reviewLinksInNotes', kind: 'val', useDefault: true, value: reviewLinksInNotes, set: setReviewLinksInNotes },
+    { key: 'processingSummaryInNotes', kind: 'val', useDefault: true, value: processingSummaryInNotes, set: setProcessingSummaryInNotes },
+    { key: 'usePublisherAssets', kind: 'val', useDefault: true, value: usePublisherAssets, set: setUsePublisherAssets },
     { key: 'adChaptersIncludeHeld', kind: 'val', useDefault: true, value: adChaptersIncludeHeld, set: setAdChaptersIncludeHeld },
     { key: 'adChapterTitleFormat', kind: 'str', useDefault: true, value: adChapterTitleFormat, set: setAdChapterTitleFormat },
     { key: 'adChapterHeldTitleFormat', kind: 'str', useDefault: true, value: adChapterHeldTitleFormat, set: setAdChapterHeldTitleFormat },
@@ -1067,6 +1085,7 @@ function Settings() {
     { key: 'maxAdDurationSeconds', kind: 'val', useDefault: true, literal: 300, value: maxAdDurationSeconds, set: setMaxAdDurationSeconds },
     { key: 'maxAdDurationConfirmedSeconds', kind: 'val', useDefault: true, literal: 900, value: maxAdDurationConfirmedSeconds, set: setMaxAdDurationConfirmedSeconds },
     { key: 'maxLlmWindowAdSeconds', kind: 'val', useDefault: true, literal: 420, value: maxLlmWindowAdSeconds, set: setMaxLlmWindowAdSeconds },
+    { key: 'maxUncorroboratedCutShare', kind: 'val', useDefault: true, literal: 50, value: maxUncorroboratedCutShare, set: setMaxUncorroboratedCutShare },
     { key: 'positionalPriorEnabled', kind: 'val', useDefault: true, value: positionalPriorEnabled, set: setPositionalPriorEnabled },
     { key: 'verificationMissHoldMinConfidence', kind: 'val', useDefault: true, literal: 0.6, value: verificationMissHoldMinConfidence, set: setVerificationMissHoldMinConfidence },
     { key: 'verificationMissAutocutMinConfidence', kind: 'val', useDefault: true, literal: 0, value: verificationMissAutocutMinConfidence, set: setVerificationMissAutocutMinConfidence },
@@ -1080,6 +1099,7 @@ function Settings() {
     { key: 'spliceVetoEnabled', kind: 'val', useDefault: true, literal: true, value: spliceVetoEnabled, set: setSpliceVetoEnabled },
     { key: 'audioAnalysisEnabled', kind: 'val', useDefault: true, literal: true, value: audioAnalysisEnabled, set: setAudioAnalysisEnabled },
     { key: 'spliceEvidenceEnabled', kind: 'val', useDefault: true, literal: true, value: spliceEvidenceEnabled, set: setSpliceEvidenceEnabled },
+    { key: 'vadGapCutSpeechlessAdjacent', kind: 'val', useDefault: true, literal: false, value: vadGapCutSpeechlessAdjacent, set: setVadGapCutSpeechlessAdjacent },
     { key: 'transcriptDifferentialEnabled', kind: 'val', useDefault: true, literal: true, value: transcriptDifferentialEnabled, set: setTranscriptDifferentialEnabled },
     // Audio fingerprinting (nested `fingerprint` state)
     { key: 'fingerprintEnabled', kind: 'val', useDefault: true, literal: true, value: fingerprint.enabled, obj: 'fingerprint', prop: 'enabled' },
@@ -1100,6 +1120,7 @@ function Settings() {
     { key: 'audioCueSnapConfidence', kind: 'val', useDefault: true, literal: 0.8, value: audioCue.snapConfidence, obj: 'audioCue', prop: 'snapConfidence' },
     { key: 'audioCueSnapLeadSeconds', kind: 'val', useDefault: true, literal: 10, value: audioCue.snapLeadSeconds, obj: 'audioCue', prop: 'snapLeadSeconds' },
     { key: 'audioCueSnapLagSeconds', kind: 'val', useDefault: true, literal: 4, value: audioCue.snapLagSeconds, obj: 'audioCue', prop: 'snapLagSeconds' },
+    { key: 'audioCueBlockReachSeconds', kind: 'val', useDefault: true, literal: 0, value: audioCue.blockReachSeconds, obj: 'audioCue', prop: 'blockReachSeconds' },
     { key: 'audioCueCaptureMinSeconds', kind: 'val', useDefault: true, literal: 0.2, value: audioCue.captureMinSeconds, obj: 'audioCue', prop: 'captureMinSeconds' },
     { key: 'audioCueCaptureMaxSeconds', kind: 'val', useDefault: true, literal: 10, value: audioCue.captureMaxSeconds, obj: 'audioCue', prop: 'captureMaxSeconds' },
     { key: 'audioCueCaptureMaxIntroSeconds', kind: 'val', useDefault: true, literal: 60, value: audioCue.captureMaxIntroSeconds, obj: 'audioCue', prop: 'captureMaxIntroSeconds' },
@@ -1348,12 +1369,9 @@ function Settings() {
     { provider: effectiveDetectionProvider, slot: detectionSlot },
     { provider: effectiveVerificationProvider, slot: verificationSlot },
     { provider: effectiveChaptersProvider, slot: chaptersSlot },
+    // same_as_pass borrows detection's catalog, which is already listed above.
+    ...(effectiveReviewProvider ? [{ provider: effectiveReviewProvider, slot: reviewSlot }] : []),
   ]);
-  const reviewRefresh = useModelsRefresh([effectiveReviewProvider
-    ? { provider: effectiveReviewProvider, slot: reviewSlot }
-    // same_as_pass borrows detection's catalog, so that is the key to
-    // rebuild and invalidate; the review slot's own key has no subscriber.
-    : { provider: effectiveDetectionProvider, slot: detectionSlot }]);
 
   const modelPricingMutation = useMutation({
     mutationFn: ({ modelId, override }: {
@@ -1439,7 +1457,7 @@ function Settings() {
           <h1 className={pageTitle}>Settings</h1>
           <div className="flex items-center gap-3 shrink-0">
             <a
-              href="https://docs.minuspod.app/"
+              href="https://minuspod.app/docs/"
               target="_blank"
               rel="noopener noreferrer"
               className={docsLink}
@@ -1461,7 +1479,7 @@ function Settings() {
         </p>
       </div>
 
-      <p className="text-sm text-muted-foreground">Unsaved settings use the Save changes bar. Sections with their own Save or Apply button save separately. Appearance changes apply immediately.</p>
+      <p className="text-sm text-muted-foreground">Changes save from the Save changes bar, except sections with their own Save or Apply button. Appearance applies immediately.</p>
 
       <SystemStatusSection
         status={status}
@@ -1570,6 +1588,8 @@ function Settings() {
         onAutoProcessEnabledChange={setAutoProcessEnabled}
         autoProcessMaxAgeHours={autoProcessMaxAgeHours}
         onAutoProcessMaxAgeHoursChange={setAutoProcessMaxAgeHours}
+        feedAddBackfillCount={feedAddBackfillCount}
+        onFeedAddBackfillCountChange={setFeedAddBackfillCount}
         dormantFeedDays={dormantFeedDays}
         onDormantFeedDaysChange={setDormantFeedDays}
         rssRefreshIntervalMinutes={rssRefreshIntervalMinutes}
@@ -1588,6 +1608,12 @@ function Settings() {
         onFeedItunesBlockChange={setFeedItunesBlock}
         requireManualApprovalDefault={requireManualApprovalDefault}
         onRequireManualApprovalDefaultChange={setRequireManualApprovalDefault}
+        preciseCutEdges={preciseCutEdges}
+        onPreciseCutEdgesChange={setPreciseCutEdges}
+        cutEdgePauseDropDb={cutEdgePauseDropDb}
+        onCutEdgePauseDropDbChange={setCutEdgePauseDropDb}
+        cutEdgeCrossfadeMs={cutEdgeCrossfadeMs}
+        onCutEdgeCrossfadeMsChange={setCutEdgeCrossfadeMs}
         heldWidenSeconds={heldWidenSeconds}
         onHeldWidenSecondsChange={setHeldWidenSeconds}
         lowAdYieldAction={lowAdYieldAction}
@@ -1601,6 +1627,11 @@ function Settings() {
         differentialFetchMode={(settings?.differentialFetchMode?.value ?? settings?.defaults?.differentialFetchMode ?? 'auto') as 'auto' | 'on' | 'off'}
         onDifferentialFetchModeChange={(v) => tunableMutation.mutate({ differentialFetchMode: v })}
       />
+
+      <SettingsGroupHeader title="Integrations" />
+
+      <GpodderSyncSection />
+      <AudiobookshelfSyncSection />
       </SettingsCategoryPanel>
 
       <SettingsCategoryPanel category="ai" activeCategory={activeCategory}>
@@ -1673,6 +1704,16 @@ function Settings() {
         verificationCatalog={verificationCatalog}
         chaptersCatalog={chaptersCatalog}
         modelsRefresh={stagesRefresh}
+        review={{
+          enabled: reviewer.enabled,
+          provider: reviewer.provider,
+          model: reviewer.model,
+          catalog: reviewCatalog,
+          onProviderChange: (slot) => handleReviewerChange({ ...reviewer, provider: slot }),
+          onModelChange: (model) => setReviewer((prev) => ({ ...prev, model })),
+          primaryIsSystemOne: isSystemOneRoute(llmProvider, ''),
+          secondaryIsSystemOne: isSystemOneRoute(secondaryProvider, ''),
+        }}
         selectedModel={selectedModel}
         verificationModel={verificationModel}
         chaptersModel={chaptersModel}
@@ -1876,6 +1917,8 @@ function Settings() {
         onMaxAdDurationConfirmedSecondsChange={setMaxAdDurationConfirmedSeconds}
         maxLlmWindowAdSeconds={maxLlmWindowAdSeconds}
         onMaxLlmWindowAdSecondsChange={setMaxLlmWindowAdSeconds}
+        maxUncorroboratedCutShare={maxUncorroboratedCutShare}
+        onMaxUncorroboratedCutShareChange={setMaxUncorroboratedCutShare}
         verificationMissHoldMinConfidence={verificationMissHoldMinConfidence}
         onVerificationMissHoldMinConfidenceChange={setVerificationMissHoldMinConfidence}
         verificationMissAutocutMinConfidence={verificationMissAutocutMinConfidence}
@@ -1901,6 +1944,8 @@ function Settings() {
         onAudioAnalysisEnabledChange={setAudioAnalysisEnabled}
         spliceEvidenceEnabled={spliceEvidenceEnabled}
         onSpliceEvidenceEnabledChange={setSpliceEvidenceEnabled}
+        vadGapCutSpeechlessAdjacent={vadGapCutSpeechlessAdjacent}
+        onVadGapCutSpeechlessAdjacentChange={setVadGapCutSpeechlessAdjacent}
         transcriptDifferentialEnabled={transcriptDifferentialEnabled}
         onTranscriptDifferentialEnabledChange={setTranscriptDifferentialEnabled}
         onDifferentialHoldMinSecondsChange={setDifferentialHoldMinSeconds}
@@ -1910,13 +1955,10 @@ function Settings() {
         reviewer={reviewer}
         onChange={handleReviewerChange}
         needsLlm={settings?.reviewerNeedsLlm ?? false}
-        primaryIsSystemOne={isSystemOneRoute(llmProvider, '')}
-        secondaryIsSystemOne={isSystemOneRoute(secondaryProvider, '')}
+        reviewerCanRun={reviewerCanRun(settings)}
+        runsOn={describeReviewRoute(reviewProviders, reviewModels, LLM_PROVIDER_LABELS)}
         onResetPrompts={() => resetPromptsMutation.mutate()}
         resetIsPending={resetPromptsMutation.isPending}
-        secondaryProviderEnabled={secondaryProviderEnabled}
-        catalog={reviewCatalog}
-        modelsRefresh={reviewRefresh}
         reviewPromptIsDefault={settings?.reviewPrompt.isDefault}
         resurrectPromptIsDefault={settings?.resurrectPrompt.isDefault}
         onResetReviewPrompt={() => resetPromptMutation.mutate('review')}
@@ -2020,10 +2062,14 @@ function Settings() {
         chaptersEnabled={chaptersEnabled}
         chaptersInNotes={chaptersInNotes}
         reviewLinksInNotes={reviewLinksInNotes}
+        processingSummaryInNotes={processingSummaryInNotes}
+        usePublisherAssets={usePublisherAssets}
         onVttTranscriptsEnabledChange={setVttTranscriptsEnabled}
         onChaptersEnabledChange={setChaptersEnabled}
         onChaptersInNotesChange={setChaptersInNotes}
         onReviewLinksInNotesChange={setReviewLinksInNotes}
+        onProcessingSummaryInNotesChange={setProcessingSummaryInNotes}
+        onUsePublisherAssetsChange={setUsePublisherAssets}
         chaptersMode={(settings?.chaptersMode?.value ?? settings?.defaults?.chaptersMode ?? 'auto') as 'auto' | 'generate' | 'off'}
         unsupportedChaptersRoute={unsupportedChaptersRoute}
         onChaptersModeChange={(v) => tunableMutation.mutate({ chaptersMode: v })}
@@ -2121,6 +2167,7 @@ function Settings() {
       <SecuritySection
         isPasswordSet={isPasswordSet}
         setupAccess={setupAccess}
+        setupTokenSource={setupTokenSource}
         logout={logout}
         refreshStatus={refreshStatus}
         cryptoReady={providersState?.cryptoReady ?? false}

@@ -1,4 +1,5 @@
 import type { Page, Route } from '@playwright/test';
+import { AUDIOBOOKSHELF_OFF } from '../../src/api/audiobookshelfDefaults';
 
 // API bodies the AdSieve specs stub the same way.
 
@@ -24,6 +25,31 @@ export function sharedStub(p: string, patternTotal = 1): unknown {
     default: return undefined;
   }
 }
+
+export const processingTimeouts = { softTimeoutSeconds: 3600, hardTimeoutSeconds: 7200, defaults: { softTimeoutSeconds: 3600, hardTimeoutSeconds: 7200 }, limits: { softMin: 300, hardMax: 86400 } };
+
+export const youtubeSettings = {
+  enabled: false, apiKeyConfigured: false, sbSubmitEnabled: false, sbVoteEnabled: false, sbRecheckEnabled: true, processDelayMinutes: 0, sbProbeAttempts: 6, sbProbeIntervalMinutes: 30,
+  sbWatchIntervalHours: 12, sbWatchMaxDays: 7, llmFallback: true, ceilingLlmFallback: true, captionsAsTranscript: false,
+  hidePrivate: true, transcribeFallback: false, proxyUrl: '', ytdlpExtraArgs: '',
+  ytdlp: { autoUpdate: true, version: '2026.10.15', lastUpdateAt: null, lastCheckAt: null, lastError: null, runtimePath: '', bakedVersion: '2026.09.01' },
+  cookies: { set: false, lines: 0, updatedAt: null },
+  bounds: { processDelayMinutes: [0, 1440], sbProbeAttempts: [1, 48], sbProbeIntervalMinutes: [5, 720], sbWatchIntervalHours: [1, 168], sbWatchMaxDays: [1, 90] },
+};
+
+export const gpodderSettings = {
+  enabled: false, serverUrl: '', username: '', deviceId: 'minuspod', targetDevices: [], syncSubscribed: true, syncYoutube: true,
+  syncLocal: false, syncRecents: false, replaceOriginals: false, settleSeconds: 30, fullCheckHours: 24, passwordConfigured: false,
+  feedAuthEnabled: false, status: { state: 'off', blockedReason: null, lastSuccessAt: null, lastError: null, nextAttemptAt: null, pushed: {} },
+  defaults: { enabled: false, serverUrl: '', username: '', deviceId: 'minuspod', targetDevices: [], syncSubscribed: true, syncYoutube: true, syncLocal: false, syncRecents: false, replaceOriginals: false, settleSeconds: 30, fullCheckHours: 24 },
+};
+
+export const audiobookshelfSettings = AUDIOBOOKSHELF_OFF;
+
+export const emailSettings = {
+  enabled: false, events: [], smtpHost: '', smtpPort: 587, smtpSecurity: 'starttls', smtpUsername: '',
+  smtpPasswordConfigured: false, fromAddress: '', recipients: '',
+};
 
 export const syncStatus = (consent: string | null, over: Record<string, unknown> = {}) => ({
   consent, consentPromptMoved: false, enabled: consent === 'receive' || consent === 'contribute', serverUrl: 'https://patterns.example.com',

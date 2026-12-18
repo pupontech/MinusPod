@@ -12,6 +12,7 @@ from config import (
     resolve_episode_log_level,
     resolve_episode_log_storage,
     LOW_AD_YIELD_ACTION_MODES,
+    resolve_whisper_device,
 )
 
 from llm_client import get_episode_token_totals, llm_disabled
@@ -55,7 +56,7 @@ def _approval_stamp(slug, episode_id, hold_for_approval, podcast_row=None):
 def _persist_episode_state(slug, episode_id, pass1_cut_count, verification_count,
                             first_pass_count, original_duration, new_duration,
                             processed_version, detection_degraded=None,
-                            run_started_iso=None, approval=None):
+                            run_started_iso=None, approval=None, processed_mode=None):
     """Upsert the processed episode row and update related DB state.
 
     ``detection_degraded``: sanitized reason string when this run degraded,
@@ -63,6 +64,7 @@ def _persist_episode_state(slug, episode_id, pass1_cut_count, verification_count
     ``run_started_iso``: only pending-recut stamps from before it are cleared,
     so a decision recorded mid-run survives.
     ``approval``: the stamp from ``_approval_stamp``; default publishes.
+    ``processed_mode``: from run_stats; None (a standalone recut) keeps the stored value.
     """
     common._require_publication_owner(slug, episode_id)
     original_final = storage.get_original_path(slug, episode_id)
@@ -75,6 +77,7 @@ def _persist_episode_state(slug, episode_id, pass1_cut_count, verification_count
         processed_size_bytes = None
     if approval is None:
         approval = _approval_stamp(slug, episode_id, hold_for_approval=False)
+    mode_kwargs = {'processed_mode': processed_mode} if processed_mode else {}
     db.upsert_episode(slug, episode_id,
         status=EpisodeStatus.PROCESSED.value,
         processed_at=utc_now_iso(),
@@ -99,6 +102,7 @@ def _persist_episode_state(slug, episode_id, pass1_cut_count, verification_count
         # degraded run re-stamps its own reason so this unconditional
         # write does not clobber the flag detection just set.
         detection_degraded=detection_degraded,
+        **mode_kwargs,
         **approval)
 
     # A completed run cuts from the markers it loaded, so only decisions
@@ -265,7 +269,7 @@ def _log_completion_summary(slug, episode_id, pass1_cut_count, *, verification_c
 
     # Periodic memory cleanup to prevent fragmentation over many processing cycles
     clear_gpu_memory()
-    mem_info = get_available_memory_gb()
+    mem_info = get_available_memory_gb(resolve_whisper_device())
     if mem_info is not None and mem_info[0] is not None:
         mem_val, mem_desc = mem_info
         audio_logger.info(f"[{slug}:{episode_id}] Post-cleanup memory: {mem_val:.1f} GB ({mem_desc})")
@@ -333,6 +337,7 @@ def _record_history_row(db, slug, episode_id, episode_title, podcast_name, statu
     if not podcast_data:
         return False
     stats = dict(run_stats or {})
+    stats.pop('processed_mode', None)  # stored on the episode row; duplicates 'mode'
     ctx = run_context.current()
     usage = ctx.failover_usage() if ctx is not None and ctx.slug == slug and ctx.episode_id == str(episode_id) else None
     if usage:
@@ -445,7 +450,8 @@ def _finalize_episode(slug, episode_id, episode_title, podcast_name,
                                 processed_version,
                                 detection_degraded=(run_stats or {}).get('detection_degraded'),
                                 run_started_iso=epoch_to_iso(start_time),
-                                approval=approval)
+                                approval=approval,
+                                processed_mode=(run_stats or {}).get('processed_mode'))
         # The row now points at the new audio, so a later failure must not roll markers back.
         if on_persisted is not None:
             on_persisted()

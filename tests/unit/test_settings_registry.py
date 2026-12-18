@@ -63,6 +63,8 @@ SEED_SNAPSHOT = {
     'week_start': 'auto',
     'reasoning_fallback_level': 'auto',
     'review_links_in_notes': 'false',
+    'processing_summary_in_notes': 'false',
+    'use_publisher_assets': 'false',
     'ad_chapters_include_held': 'false',
     'ad_chapter_title_format': 'Ad: {label}',
     'ad_chapter_held_title_format': 'Possible ad: {label}',
@@ -87,11 +89,13 @@ SEED_SNAPSHOT = {
     'splice_evidence_enabled': 'true',
     'differential_hold_min_seconds': '10',
     'held_widen_seconds': '0',
+    'cut_edge_pause_drop_db': '15',
+    'cut_edge_crossfade_ms': '40',
     'differential_measured_corr_max': '0.60',
     'differential_fetch_mode': 'auto',
     'skip_second_pass': 'false',
     'transcript_differential_enabled': 'true',
-    'enable_ad_review': 'false',
+    'enable_ad_review': 'true',
     'keep_original_audio': 'true',
     'learning_min_confidence': '0.85',
     'learning_min_confidence_long': '0.92',
@@ -123,6 +127,7 @@ SEED_SNAPSHOT = {
     'only_expose_processed_default': 'false',
     'feed_itunes_block': 'true',
     'require_manual_approval_default': 'false',
+    'precise_cut_edges': 'false',
     'whats_new_on_upgrade': 'true',
     'openai_base_url': 'http://localhost:8000/v1',
     'systemone_base_url': '',
@@ -146,6 +151,7 @@ SEED_SNAPSHOT = {
     'adaptive_refresh_enabled': 'true',
     'adaptive_refresh_max_minutes': '60',
     'auto_process_max_age_hours': '48',
+    'feed_add_backfill_count': '0',
     'dormant_feed_days': '0',
     'unfetched_retention_days': '0',
     'fetched_retention_grace_days': '3',
@@ -161,7 +167,7 @@ SEED_SNAPSHOT = {
     'community_sync_frequency': 'daily',
     'whisper_api_timeout_seconds': '600',
     'transcribe_max_chunk_seconds': '600',
-    'local_model_idle_unload_seconds': '300',
+    'local_model_idle_unload_seconds': '1800',
     'whisper_pool_enabled': 'false',
     'whisper_pool_max_requests': '4',
     'whisper_pool_max_episodes': '1',
@@ -191,6 +197,27 @@ SEED_SNAPSHOT = {
     'failover_recovery_probes': '3',
     'local_upload_max_mb': '1024',
     'whisper_max_attempts': '2',
+    'gpodder_enabled': 'false',
+    'gpodder_server_url': '',
+    'gpodder_username': '',
+    'gpodder_device_id': 'minuspod',
+    'gpodder_target_devices': '[]',
+    'gpodder_sync_subscribed': 'true',
+    'gpodder_sync_youtube': 'true',
+    'gpodder_sync_local': 'false',
+    'gpodder_sync_recents': 'false',
+    'gpodder_replace_originals': 'false',
+    'gpodder_settle_seconds': '30',
+    'gpodder_full_check_hours': '24',
+    'abs_enabled': 'false',
+    'abs_server_url': '',
+    'abs_library_id': '',
+    'abs_folder_id': '',
+    'abs_sync_subscribed': 'true',
+    'abs_sync_youtube': 'true',
+    'abs_sync_local': 'false',
+    'abs_max_episodes_to_keep': '0',
+    'abs_remove_on_delete': 'false',
     'youtube_enabled': 'false',
     'youtube_process_delay_minutes': '60',
     'youtube_sb_probe_attempts': '6',
@@ -206,6 +233,8 @@ SEED_SNAPSHOT = {
     'youtube_ytdlp_extra_args': '',
     'youtube_proxy_url': '',
     'youtube_sb_submit_enabled': 'false',
+    'youtube_sb_vote_enabled': 'false',
+    'youtube_sb_recheck_enabled': 'true',
 }
 
 # The pre-registry bulk reset endpoint reset exactly these keys (62 hand-enumerated + 23 stage tunables via
@@ -214,7 +243,7 @@ EXPECTED_AD_RESET_KEYS = {
     'system_prompt', 'verification_prompt', 'claude_model',
     'verification_model', 'whisper_model', 'vtt_transcripts_enabled',
     'chapters_enabled', 'chapters_mode', 'chapters_in_notes', 'queue_order',
-    'review_links_in_notes', 'chapters_model',
+    'review_links_in_notes', 'processing_summary_in_notes', 'use_publisher_assets', 'chapters_model',
     'skip_second_pass', 'differential_fetch_mode',
     'transcript_differential_enabled',
     'ad_chapters_include_held', 'ad_chapter_title_format',
@@ -241,15 +270,16 @@ EXPECTED_AD_RESET_KEYS = {
     'whisper_backend', 'whisper_api_base_url', 'whisper_api_key',
     'whisper_api_model', 'whisper_compute_type', 'whisper_language',
     'skip_flac_compression', 'transcribe_raw_api_chunks', 'vad_gap_detection_enabled',
-    'vad_gap_start_min_seconds', 'vad_gap_mid_min_seconds',
-    'vad_gap_tail_min_seconds',
+    'vad_gap_cut_speechless_adjacent', 'vad_gap_start_min_seconds',
+    'vad_gap_mid_min_seconds', 'vad_gap_tail_min_seconds',
     'audio_cue_detection_enabled', 'audio_cue_freq_min_hz',
     'audio_cue_freq_max_hz', 'audio_cue_prominence_db',
     'audio_cue_min_confidence', 'audio_cue_template_score',
     'audio_cue_formant_atten_db', 'audio_cue_create_from_pairs',
     'audio_cue_cut_matches',
     'audio_cue_snap_confidence', 'audio_cue_snap_lead_seconds',
-    'audio_cue_snap_lag_seconds', 'audio_cue_capture_min_seconds',
+    'audio_cue_snap_lag_seconds', 'audio_cue_block_reach_seconds',
+    'audio_cue_capture_min_seconds',
     'audio_cue_capture_max_seconds', 'audio_cue_capture_max_intro_seconds',
     'audio_cue_capture_max_outro_seconds', 'audio_cue_pair_confidence',
     'audio_cue_pair_min_break_seconds', 'audio_cue_pair_max_break_seconds',
@@ -269,6 +299,7 @@ EXPECTED_AD_RESET_KEYS = {
     'chapter_title_reasoning_budget', 'chapter_title_reasoning_level',
     'ollama_num_ctx', 'window_size_seconds', 'window_overlap_seconds',
     'held_widen_seconds',
+    'cut_edge_pause_drop_db', 'cut_edge_crossfade_ms',
     'verification_miss_hold_min_confidence',
     'verification_miss_autocut_min_confidence',
     'learning_min_confidence', 'learning_min_confidence_long',
@@ -293,6 +324,7 @@ NON_RESETTABLE_KEYS = (
     'max_feed_episodes', 'offline_queue_enabled', 'offline_queue_ttl_hours',
     'only_expose_processed_default', 'feed_itunes_block', 'omit_temperature',
     'require_manual_approval_default', 'whats_new_on_upgrade',
+    'precise_cut_edges',
     'podping_enabled', 'positional_prior_enabled',
     'processing_hard_timeout_seconds', 'processing_soft_timeout_seconds',
     'retention_days', 'review_max_boundary_shift', 'review_model',
@@ -390,7 +422,7 @@ class TestSeedSnapshot:
             'artwork_watermark_enabled': 'false',
             'audio_bitrate': '128k',
             'auto_process_enabled': 'true',
-            'enable_ad_review': 'false',
+            'enable_ad_review': 'true',
             'feed_auth_enabled': 'false',
             'llm_provider': 'anthropic',
             'max_artwork_bytes': '26214400',
@@ -431,12 +463,13 @@ class TestResetSetting:
             'vad_gap_mid_min_seconds': '8.0',
             'min_content_between_ads_seconds': '12.0',
             'ad_detection_exclude_start_seconds': '0',
+            'max_uncorroborated_cut_share': '50.0',
             'audio_cue_freq_min_hz': '1500',
             'audio_cue_pair_orient_window_seconds': '20.0',
             'silence_snap_noise_db': '-50.0',
             'pricing_source_mode': 'auto',
             'transcribe_max_chunk_seconds': '600',
-            'local_model_idle_unload_seconds': '300',
+            'local_model_idle_unload_seconds': '1800',
         }
         for key, value in expected.items():
             temp_db.set_setting(key, 'customized', is_default=False)
@@ -493,7 +526,7 @@ class TestGetDefaults:
         expected = {
             'minCutConfidence': 0.80,
             'maxFeedEpisodes': 300,
-            'enableAdReview': False,
+            'enableAdReview': True,
             'reviewModel': 'same_as_pass',
             'reviewMaxBoundaryShift': 60,
             'vttTranscriptsEnabled': True,
@@ -503,6 +536,7 @@ class TestGetDefaults:
             'whisperLanguage': 'en',
             'whisperComputeType': 'auto',
             'vadGapDetectionEnabled': True,
+            'vadGapCutSpeechlessAdjacent': False,
             'vadGapMidMinSeconds': 8.0,
             'minContentBetweenAdsSeconds': 12.0,
             'adDetectionExcludeStartSeconds': 0.0,
@@ -522,7 +556,7 @@ class TestGetDefaults:
             'maxRssBytes': 209715200,
             'maxAudioDownloadMb': 500,
             'transcribeMaxChunkSeconds': 600,
-            'localModelIdleUnloadSeconds': 300,
+            'localModelIdleUnloadSeconds': 1800,
             'transcribeConcurrentChunks': 4,
             'transcribeChunkOverlapSeconds': 30,
             'parakeetCpuWorkers': 1,
@@ -563,7 +597,7 @@ class TestGetDefaults:
             spec.payload_key for spec in SETTINGS_REGISTRY.values()
             if spec.payload_key
         }
-        assert len(payload_keys) == 207
+        assert len(payload_keys) == 216
         assert 'systemoneBaseUrl' in payload_keys
         assert 'failoverWhisperMaxAttempts' in payload_keys
         assert 'audioCuePairOrientWindowSeconds' not in payload_keys
@@ -631,12 +665,13 @@ class TestShippedPromptsTrackTheDefault:
             assert SETTINGS_REGISTRY[key].refresh_default, key
 
     def test_nothing_else_is_refreshable(self):
-        """A user-visible tunable must not be silently reset on upgrade."""
+        """Only shipped prompts and the idle-unload default track the shipped value."""
         from database.settings import SETTINGS_REGISTRY
         refreshable = {k for k, s in SETTINGS_REGISTRY.items() if s.refresh_default}
         assert refreshable == {'system_prompt', 'verification_prompt',
                                'review_prompt', 'resurrect_prompt',
-                               'chapter_prompt', 'pattern_cleanup_prompt'}
+                               'chapter_prompt', 'pattern_cleanup_prompt',
+                               'local_model_idle_unload_seconds'}
 
     def test_refreshable_defaults_report_current_text(self):
         from database.settings import iter_refreshable_defaults

@@ -3,7 +3,6 @@ import json
 import math
 import sqlite3
 import logging
-import os
 import re
 import shutil
 import threading
@@ -25,6 +24,7 @@ from cancel import request_cancellation, wait_for_cancellation
 from database.ad_scope import UnknownPlatform, validate_platform_override
 from database.error_text import redact_error
 import feed_problems
+from base_url import get_base_url
 from processing_queue import ProcessingQueue
 from config import (
     resolve_dormant_feed_days,
@@ -579,6 +579,7 @@ _CUE_FLOAT_OVERRIDE_FIELDS = [
     ('cueSnapConfidenceOverride',      'cue_snap_confidence_override',         0.0, 1.0),
     ('cueSnapLeadOverride',            'cue_snap_lead_override',               0.5, 30.0),
     ('cueSnapLagOverride',             'cue_snap_lag_override',                0.5, 30.0),
+    ('cueBlockReachOverride',          'cue_block_reach_override',             0.0, 600.0),
     ('maxAdDurationOverride',          'max_ad_duration_override',             1.0, 3600.0),
     ('adDetectionExcludeStartOverride', 'ad_detection_exclude_start_override', 0.0, 600.0),
     ('maxAdDurationRejectOverride',    'max_ad_duration_reject_override',      30.0, 3600.0),
@@ -605,6 +606,8 @@ def _normalize_cue_float_override(value, field_name, lo, hi):
 _NULLABLE_BOOL_FIELDS = [
     ('audioReplacementSoundOverride', 'audio_replacement_sound_override'),
     ('audioMp3StreamCopyOverride', 'audio_mp3_stream_copy_override'),
+    ('audioNormalizeOverride',     'audio_normalize_override'),
+    ('vadGapCutSpeechlessOverride', 'vad_gap_cut_speechless_override'),
     ('silenceSnapEnabled',       'silence_snap_enabled'),
     ('transitionSnapEnabled',    'transition_snap_enabled'),
     ('spliceVetoEnabled',        'splice_veto_enabled'),
@@ -921,8 +924,7 @@ logger = logging.getLogger('podcast.api')
 
 def _public_feed_url(slug, key):
     """Subscribable feed URL, carrying ?key= while feed auth is enabled."""
-    return modified_feed_url(os.environ.get('BASE_URL', 'http://localhost:8000'),
-                             slug, key)
+    return modified_feed_url(get_base_url(), slug, key)
 
 
 def _podcast_base_json(podcast, feed_url, db, global_actions=None) -> dict:
@@ -932,6 +934,7 @@ def _podcast_base_json(podcast, feed_url, db, global_actions=None) -> dict:
     return {
         'slug': podcast['slug'],
         'feedType': podcast.get('feed_type', 'subscribed'),
+        'audiobookshelfSyncExcluded': bool(podcast.get('abs_sync_excluded')),
         'title': podcast['title'] or podcast['slug'],
         'titleOverride': podcast.get('title_override'),
         'descriptionOverride': podcast.get('description_override'),
@@ -955,6 +958,8 @@ def _podcast_base_json(podcast, feed_url, db, global_actions=None) -> dict:
             else 'inherit'),
         'chaptersInNotes': podcast.get('chapters_in_notes'),
         'reviewLinksInNotes': podcast.get('review_links_in_notes'),
+        'processingSummaryInNotes': podcast.get('processing_summary_in_notes'),
+        'usePublisherAssets': podcast.get('use_publisher_assets'),
         # Compatibility fields (spec 1.4): derived from the feed's resolved
         # segment actions, not the retired ad_chapters_enabled_override /
         # ad_chapter_categories_override columns.
@@ -1162,7 +1167,11 @@ def _episode_summary_json(ep, *, slug, is_local, storage, job_states,
         'descriptionSkipped': base['descriptionSkipped'],
         'durationSkipped': base['durationSkipped'],
         'passthroughEnabled': base['passthroughEnabled'],
+        'processedMode': base['processedMode'],
+        **({'transcriptAvailable': base['transcriptAvailable']}
+           if 'transcriptAvailable' in base else {}),
         'hasBeenProcessed': base['hasBeenProcessed'],
+        'audioRemoved': base['audioRemoved'],
         'description': truncate(description, 200) if description else None,
     }
 
@@ -1476,7 +1485,8 @@ def _add_youtube_feed(data, db):
                 data['onlyExposeProcessedEpisodes'])
         updates.update(mode_updates)
         with db.transaction() as conn:
-            db.create_podcast(slug, canonical, title, feed_type='youtube', conn=conn)
+            db.create_podcast(slug, canonical, title, feed_type='youtube', conn=conn,
+                              backfill_pending=True)
             db.update_podcast(slug, conn=conn, **updates)
         if data.get('artworkUrl'):
             get_storage().download_artwork(slug, [data['artworkUrl']])
@@ -1614,7 +1624,9 @@ def add_feed():
     audio_output_overrides = {}
     for json_key, db_key in (
             ('audioReplacementSoundOverride', 'audio_replacement_sound_override'),
-            ('audioMp3StreamCopyOverride', 'audio_mp3_stream_copy_override')):
+            ('audioMp3StreamCopyOverride', 'audio_mp3_stream_copy_override'),
+            ('audioNormalizeOverride', 'audio_normalize_override'),
+            ('vadGapCutSpeechlessOverride', 'vad_gap_cut_speechless_override')):
         if json_key in data:
             value, error = _normalize_cue_bool_override(data[json_key], json_key)
             if error:
@@ -1629,7 +1641,7 @@ def add_feed():
 
     # Create podcast
     try:
-        db.create_podcast(slug, source_url)
+        db.create_podcast(slug, source_url, backfill_pending=True)
         logger.info(f"Created new feed: {slug} -> {safe_url_for_log(source_url)}")
         if 'downloadUserAgentOverride' in data:
             db.update_podcast(slug, download_user_agent_override=download_ua_override)
@@ -1794,7 +1806,7 @@ def import_opml():
 
         # Create podcast
         try:
-            db.create_podcast(slug, source_url, title or None)
+            db.create_podcast(slug, source_url, title or None, backfill_pending=True)
             imported.append({'url': source_url, 'slug': slug})
             logger.info(f"OPML import: Created feed {slug}")
         except Exception as e:
@@ -1861,7 +1873,7 @@ def export_opml():
             return error_response('slugs matched no feeds', 400)
     # Keyed while feed auth is enabled, so a re-import after enable or
     # rotation subscribes apps with working URLs.
-    base_url = os.environ.get('BASE_URL', 'http://localhost:8000')
+    base_url = get_base_url()
     xml_output = build_opml_xml(podcasts, mode, base_url, get_feed_auth_key(db))
 
     filename = 'minuspod-feeds.opml' if mode == 'original' else 'minuspod-feeds-modified.opml'
@@ -2159,6 +2171,11 @@ def update_feed(slug):
     if 'autoProcessOverride' in data:
         updates['auto_process_override'] = _serialize_auto_process(data['autoProcessOverride'])
 
+    if 'audiobookshelfSyncExcluded' in data:
+        if not isinstance(data['audiobookshelfSyncExcluded'], bool):
+            return error_response('audiobookshelfSyncExcluded must be a boolean', 400)
+        updates['abs_sync_excluded'] = int(data['audiobookshelfSyncExcluded'])
+
     if 'autoProcessMaxAgeHoursOverride' in data:
         hours = data['autoProcessMaxAgeHoursOverride']
         if hours is not None and not valid_auto_process_max_age(hours):
@@ -2256,7 +2273,9 @@ def update_feed(slug):
         updates['show_notes_chapters'] = 1 if data['showNotesChapters'] else 0
 
     for key, column in (('chaptersInNotes', 'chapters_in_notes'),
-                        ('reviewLinksInNotes', 'review_links_in_notes')):
+                        ('reviewLinksInNotes', 'review_links_in_notes'),
+                        ('processingSummaryInNotes', 'processing_summary_in_notes'),
+                        ('usePublisherAssets', 'use_publisher_assets')):
         if key in data:
             val, err = _normalize_override(data[key], CHAPTERS_IN_NOTES_VALUES, key)
             if err:
@@ -2485,15 +2504,21 @@ def update_feed(slug):
         from main_app.feeds import invalidate_feed_cache
         invalidate_feed_cache()
 
-        # Return updated feed data
+        before_row = podcast
         podcast = db.get_podcast_by_slug(slug)
+        from main_app.feeds import on_feed_mode_changed
+        try:
+            mode_refreshed = on_feed_mode_changed(slug, before_row, podcast) is not None
+        except Exception as e:
+            mode_refreshed = False
+            logger.warning(f"Feed refresh after mode change failed for {slug}: {e}")
 
         # Settings that alter the served RSS body must regenerate it. Clearing etag and
         # last_modified first means a failed force-refresh cannot be followed by a 304.
         # Covers title_override and description (channel <title>/<description>, #375),
         # source_url (#484: old-host validators could false-304), own_episode_guids (#598)
         # and local-feed metadata (routed to rebuild_local_feed, not an upstream fetch).
-        if ('max_episodes' in updates or 'only_expose_processed_episodes' in updates
+        if (not mode_refreshed and ('max_episodes' in updates or 'only_expose_processed_episodes' in updates
                 or 'title_override' in updates or 'description_override' in updates
                 or 'source_url' in updates
                 or 'own_episode_guids' in updates or 'title_skip_patterns' in updates
@@ -2505,14 +2530,16 @@ def update_feed(slug):
                 or 'explicit' in updates or 'categories' in updates
                 or 'p20_channel_json' in updates or 'description' in updates
                 or 'chapters_in_notes' in updates
-                or 'review_links_in_notes' in updates):
+                or 'review_links_in_notes' in updates
+                or 'processing_summary_in_notes' in updates)):
             db.update_podcast_etag(slug, None, None)
             try:
                 from main_app.feeds import refresh_rss_feed
                 refresh_rss_feed(slug, podcast['source_url'], force=True)
             except Exception as e:
                 logger.warning(f"Feed refresh after settings change failed for {slug}: {e}")
-            if 'chapters_in_notes' in updates or 'review_links_in_notes' in updates:
+            if ('chapters_in_notes' in updates or 'review_links_in_notes' in updates
+                    or 'processing_summary_in_notes' in updates):
                 try:
                     recents_feed.rebuild_recents_feed()
                 except Exception as e:
@@ -2567,6 +2594,7 @@ def _clear_deletion_fence(db, podcast_id) -> None:
         conn = db.get_connection()
         conn.execute('UPDATE podcasts SET deletion_requested_at = NULL WHERE id = ?',
                      (podcast_id,))
+        db.bump_gpodder_change(conn)  # a pass inside the window dropped the feed's URL
         conn.commit()
     except Exception:
         logger.exception(f"Could not clear the deletion marker for podcast {podcast_id}")

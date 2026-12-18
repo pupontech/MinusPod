@@ -20,11 +20,11 @@ from user_agent import download_user_agent
 import utils.audio
 from utils.errors import (
     ServiceUnavailableError, AudioTooLargeError, AudioExtractionError,
-    AudioExtractionTimeout, ModelLoadError,
+    AudioExtractionTimeout, HelperCrashedError, ModelLoadError, mentions_memory_failure,
     TranscriptionRejectedError,
 )
 from utils.segments import normalize_segments
-from utils.text import transcript_gaps
+from utils.text import sparse_segment_holes, transcript_gaps
 from utils.language import LANGUAGE_CODE_RE, primary_language_subtag
 from utils.time import format_vtt_timestamp
 from utils.gpu import clear_gpu_memory, get_gpu_device_name
@@ -57,6 +57,7 @@ from config import (
     log_download_query_enabled,
     HOLE_RETRANSCRIBE_MAX_HOLES, HOLE_RETRANSCRIBE_MAX_SECONDS, HOLE_RETRANSCRIBE_QUIET_DB,
     HOLE_LANGUAGE_RETRY_MAX_WORDS_PER_SECOND, HOLE_LANGUAGE_MIN_PROBABILITY,
+    HOLE_LANGUAGE_RETRY_MIN_WORD_RATIO,
 )
 
 # Suppress ONNX Runtime warnings before importing faster_whisper
@@ -415,7 +416,7 @@ class Transcriber:
             common.unlink_quiet(flac_path)
 
     def _record_local_stats(self, outcome, batch_size, retry_count, device, model,
-                            backend, error=None) -> None:
+                            backend, error=None, helper_failure=False) -> None:
         """Store and persist the outcome of a local batched transcription."""
         stats = {
             'outcome': outcome,
@@ -429,6 +430,7 @@ class Transcriber:
         }
         if error is not None:
             stats['error'] = error[:500]
+            stats['helper_failure'] = helper_failure
         self.last_transcription_stats = stats
         local._record_local_transcription_outcome(stats)
 
@@ -490,7 +492,7 @@ class Transcriber:
     def _retry_with_language_detection(self, chunk_path: str, language_override: str | None,
                                        pinned: list[dict], span_s: float, label: str
                                        ) -> tuple[list[dict], str | None]:
-        """Re-decode a sparse pinned-language span with detection; (segments, language) when it beats the pinned decode."""
+        """Re-decode a sparse pinned-language span with detection; (segments, language) when it detects another language with enough words."""
         whisper_settings = settings.active_whisper_settings()
         pinned_language = settings._effective_language(language_override, whisper_settings)
         pinned_words = _word_count(pinned)
@@ -513,7 +515,8 @@ class Transcriber:
         retried_words = _word_count(retried)
         accepted = bool(language and language != primary_language_subtag(pinned_language)
                         and (probability is None or probability >= HOLE_LANGUAGE_MIN_PROBABILITY)
-                        and retried_words > pinned_words)
+                        and retried_words > 0
+                        and retried_words >= pinned_words * HOLE_LANGUAGE_RETRY_MIN_WORD_RATIO)
         logger.info(f"{prefix}{label} retry with language detection {'accepted' if accepted else 'rejected'}: "
                     f"{language or 'no language'} "
                     f"(probability {'n/a' if probability is None else f'{probability:.2f}'}), "
@@ -588,14 +591,18 @@ class Transcriber:
     @_pinned_device
     def repair_gaps(self, audio_path: str, segments: list[dict], min_s: float,
                     language_override: str | None = None,
-                    skip=()) -> tuple[list[dict], list[dict]]:
+                    skip=(), sparse: bool = False) -> tuple[list[dict], list[dict]]:
         """Re-decode transcript gaps of min_s or more the batched decoder skipped.
 
         Holes matching a `skip` record are left alone; caps keep the largest holes.
+        With `sparse`, a long segment holding almost no words is a hole too: its re-decode replaces
+        it (removed from `segments` in place) only when it holds at least twice the words.
         Returns (added segments flagged novad_hole, holes that held nothing as {start, end, reason}).
         """
         prefix = settings._log_prefix()
         holes = transcript_gaps(segments, min_s)
+        sparse_holes = sparse_segment_holes(segments) if sparse else []
+        holes.extend(hole for hole in sparse_holes if hole not in holes)
         known = [hole for hole in holes if chunking._hole_recorded(hole, skip)]
         if known:
             logger.info(f"{prefix}Skipping {len(known)} untranscribed hole(s) "
@@ -623,7 +630,16 @@ class Transcriber:
             recovered, reason = self.transcribe_span_no_vad(
                 audio_path, hole_start, hole_end, language_override, 'novad_hole',
                 quiet_db=HOLE_RETRANSCRIBE_QUIET_DB)
-            if recovered:
+            old = next((seg for seg in segments if (seg['start'], seg['end']) == (hole_start, hole_end)
+                        and (hole_start, hole_end) in sparse_holes), None)
+            if old is not None and recovered:
+                if (sum(len(seg.get('text', '').split()) for seg in recovered)
+                        >= 2 * len(old.get('text', '').split())):
+                    segments.remove(old)
+                    added.extend(recovered)
+                else:
+                    empty.append({'start': hole_start, 'end': hole_end, 'reason': 'not_denser'})
+            elif recovered:
                 added.extend(recovered)
             elif reason:
                 empty.append({'start': hole_start, 'end': hole_end, 'reason': reason})
@@ -1104,10 +1120,9 @@ class Transcriber:
                 except Exception as inner_e:
                     if run_context.is_cancellation(inner_e):
                         raise
-                    error_str = str(inner_e).lower()
-                    is_oom = 'out of memory' in error_str
+                    is_oom = mentions_memory_failure(inner_e, 'out of memory')
 
-                    if ('cuda' in error_str or is_oom) and retry_count < max_retries - 1:
+                    if (is_oom or mentions_memory_failure(inner_e, 'cuda')) and retry_count < max_retries - 1:
                         retry_count += 1
                         if is_oom:
                             old_batch_size = batch_size
@@ -1139,7 +1154,8 @@ class Transcriber:
             logger.error(f"Transcription failed: {e}")
             self._record_local_stats('failed', batch_size, retry_count, device,
                                      current_model, error=redact_exc(e),
-                                     backend=whisper_settings['backend'])
+                                     backend=whisper_settings['backend'],
+                                     helper_failure=isinstance(e, HelperCrashedError))
             # Clean up GPU memory on ANY failure to prevent memory leaks
             # This is critical for OOM recovery - free memory before retry
             try:
@@ -1532,8 +1548,7 @@ class Transcriber:
             except Exception as e:
                 if run_context.is_cancellation(e):
                     raise
-                error_str = str(e).lower()
-                if 'out of memory' in error_str or 'oom' in error_str or 'cuda' in error_str:
+                if mentions_memory_failure(e, 'out of memory', 'oom', 'cuda'):
                     logger.warning(f"OOM during regular transcription, falling back to chunked: {e}")
                     # Reduce chunk size for chunked attempt
                     chunk_duration = max(CHUNK_MIN_DURATION_SECONDS, chunk_duration // 2)
@@ -1634,8 +1649,9 @@ class Transcriber:
                         _progress_window.reset(window_token)
 
                     if chunk_segments is None:
-                        error = (self.last_transcription_stats or {}).get('error', '')
-                        if 'cuda' in error.lower() or 'out of memory' in error.lower():
+                        stats = self.last_transcription_stats or {}
+                        error = stats.get('error', '')
+                        if not stats.get('helper_failure') and ('cuda' in error.lower() or 'out of memory' in error.lower()):
                             raise RuntimeError(
                                 f"Local CUDA transcription failed: {error}")
                         failed_chunks.append((chunk_start, chunk_end_with_overlap))
@@ -1691,8 +1707,7 @@ class Transcriber:
                 except Exception as e:
                     if run_context.is_cancellation(e):
                         raise
-                    error_str = str(e).lower()
-                    is_oom = 'out of memory' in error_str or 'oom' in error_str or 'cuda' in error_str
+                    is_oom = mentions_memory_failure(e, 'out of memory', 'oom', 'cuda')
 
                     if is_oom and oom_retry_count < max_oom_retries:
                         oom_retry_count += 1

@@ -2,6 +2,7 @@
 
 import logging
 from ad_detector import extend_ad_boundaries_by_content
+from ad_detector.silence_boundary_snap import snap_ad_boundaries_to_silence
 
 from ad_detector.boundaries import (
     snap_extended_ad_tails_to_splice,
@@ -10,29 +11,34 @@ from ad_detector.boundaries import (
 )
 
 from audio_processor import get_replacement_duration
+from utils.audio import ffmpeg_energy_reader
 from utils.markers import (EDGE_TOLERANCE, carve_fragment,
                            ensure_hold_id,
                            carve_partly_cut, is_carved,
                            clip_merge_spans, dai_core_bounds, invalidate_tail_provenance,
-                           merge_runs, precise_edge, reviewer_edge_locked, subtract_spans)
+                           merge_runs, precise_edge, reviewer_edge_locked, subtract_spans, user_confirms)
 
 from utils.short_asks import floor_for
 from utils.time import (
     merge_cut_spans, overlap_ratio, overlap_seconds,
     ranges_overlap,
 )
+from ad_detector.cue_block_anchor import anchor_cue_blocks, sync_block_edit
 from ad_detector.cue_boundary_snap import MIN_CUE_CONFIDENCE_FOR_SNAP
 from utils.transcript_edges import TranscriptIndex, dai_slot_resume
 
 from config import (
     MIN_AD_DURATION, MIN_AD_DURATION_FOR_REMOVAL,
     CORRECTION_MATCH_MIN_COVERAGE,
-    is_known_ad, is_pending_review, resolve_silence_snap_tunables,
+    is_known_ad, is_pending_review, resolve_feed_cue_settings, resolve_silence_snap_tunables,
     TERMINAL_SNAP_WINDOW_SECONDS,
 )
 
 from splice_calibration import SPLICE_EVENTS_CALIBRATED_STATUSES
 
+from ad_validator import hold_marker
+from config import HOLD_REASON_HIGH_CUT_SHARE
+from utils.markers import covered_seconds, has_independent_evidence, is_deliberate_cut
 from main_app.pipeline import review
 from main_app.pipeline.shared import (db, storage)
 
@@ -50,6 +56,26 @@ def _find_master(all_ads, ad):
         if master.get('start') == ad.get('start') and master.get('end') == ad.get('end'):
             return master
     return None
+
+
+def _hold_high_cut_share(ads_to_remove, all_ads, episode_duration, max_share_pct, tag=''):
+    """Hold every uncorroborated cut when together they exceed the episode share limit; returns the cuts left."""
+    if not max_share_pct or not episode_duration:
+        return ads_to_remove
+    weak = [ad for ad in ads_to_remove if not (is_deliberate_cut(ad) or has_independent_evidence(ad))]
+    share = covered_seconds([(ad['start'], ad['end']) for ad in weak], 0.0, episode_duration) / episode_duration * 100
+    if share <= max_share_pct:
+        return ads_to_remove
+    held_ids = {id(ad) for ad in weak}
+    for ad in weak:
+        master = _find_master(all_ads, ad)
+        for marker in {id(m): m for m in (ad, master) if m is not None}.values():
+            hold_marker(marker, HOLD_REASON_HIGH_CUT_SHARE)
+            marker['was_cut'] = False  # held markers must not read as cut before the render finalizes
+    audio_logger.info(
+        f"{tag} Cut-share guard: uncorroborated cuts cover {share:.1f}% of the episode "
+        f"(limit {max_share_pct:g}%), held {len(weak)} for review")
+    return [ad for ad in ads_to_remove if id(ad) not in held_ids]
 
 
 def _cut_groups(cuts):
@@ -363,6 +389,36 @@ def _snap_terminal_starts(slug, episode_id, ads_to_remove, all_ads_with_validati
     return snapped
 
 
+def _anchor_cue_blocks(slug, episode_id, podcast_id, ads_to_remove, all_ads_with_validation,
+                       audio_analysis_result, protected):
+    """Start cuts at ad-break cues and join the gaps after them, mirroring the edits onto the saved markers."""
+    if not ads_to_remove or not audio_analysis_result:
+        return
+    cues = audio_analysis_result.get_signals_by_type('audio_cue')
+    if not cues:
+        return
+    settings = resolve_feed_cue_settings(db, podcast_id)
+    if settings['block_reach'] <= 0:
+        return
+    masters = {id(ad): _find_master(all_ads_with_validation, ad) for ad in ads_to_remove}
+    blocks = anchor_cue_blocks(ads_to_remove, cues, settings, protected)
+    if not blocks:
+        return
+    for block in blocks:
+        for ad in block['markers']:
+            master = masters.get(id(ad))
+            if master is not None and master is not ad:
+                sync_block_edit(ad, master)
+    snapped = [(b['cue'].details.get('template_id'), b['cue'].start)
+               for b in blocks if b['anchored']]
+    if snapped and podcast_id is not None:
+        try:
+            db.mark_cue_detections_snapped(podcast_id, episode_id, snapped)
+        except Exception as e:
+            audio_logger.warning(f"[{slug}:{episode_id}] Cue block telemetry skipped: {e}")
+    storage.save_combined_ads(slug, episode_id, all_ads_with_validation)
+
+
 def _complete_cut_tails(slug, episode_id, ads_to_remove, all_ads_with_validation,
                         segments, podcast_name=None):
     """Re-run content end extension after the reviewer, never past a reviewer-locked end."""
@@ -458,6 +514,56 @@ def _snap_completed_cut_tails_to_splice(
     return snapped
 
 
+def _snap_cut_edges_to_words(slug, episode_id, ads_to_remove, all_ads_with_validation,
+                             segments, audio_path, duration=None, energy_reader=None,
+                             silence_spans=None, silence_tunables=None, drop_db=None, *,
+                             precise_cut_edges):
+    """With precise_cut_edges, put each cut edge in a pause beside a word boundary, never inside a word.
+    Off, a cut drops any edge_pause_s a flag-on run stored; a cut the snap changes is a new dict."""
+    if not ads_to_remove:
+        return ads_to_remove
+    if not precise_cut_edges:
+        if not any('edge_pause_s' in ad for ad in ads_to_remove):
+            return ads_to_remove
+        return [{k: v for k, v in ad.items() if k != 'edge_pause_s'} for ad in ads_to_remove]
+    if not segments or not (silence_spans or audio_path or energy_reader):
+        return ads_to_remove
+    reader = energy_reader or (ffmpeg_energy_reader(audio_path) if audio_path else None)
+    tunables = (silence_tunables if silence_tunables is not None
+                else resolve_silence_snap_tunables(db))
+    masters = all_ads_with_validation or []
+    pool = [*masters, *ads_to_remove]
+    result, changed = [], False
+    for index, ad in enumerate(ads_to_remove):
+        updated = {k: v for k, v in ad.items() if k not in ('edge_snap', 'edge_pause_s')}
+        snap_ad_boundaries_to_silence(
+            [updated], silence_spans or [], tunables['max_distance_seconds'],
+            tunables['min_duration_seconds'], word_segments=segments, energy_reader=reader,
+            neighbours=[m for m in pool if m is not ad], duration=duration, drop_db=drop_db)
+        if 'edge_snap' not in updated:
+            result.append(ad)
+            continue
+        if updated['start'] > ad['start'] or updated['end'] < ad['end']:
+            clip_merge_spans(updated, updated['start'], updated['end'])
+        moved = (updated['start'], updated['end']) != (ad['start'], ad['end'])
+        if moved:
+            audio_logger.info(
+                f"[{slug}:{episode_id}] Word snap: cut {ad['start']:.2f}s-{ad['end']:.2f}s "
+                f"to {updated['start']:.2f}s-{updated['end']:.2f}s")
+        master = _find_master(masters, ad) if masters else None
+        if master is not None:
+            master.update({k: updated[k] for k in (
+                'start', 'end', 'edge_snap', 'edge_pause_s') if k in updated})
+            if moved:
+                clip_merge_spans(master, master['start'], master['end'])
+        changed = changed or master is not None
+        pool[len(masters) + index] = updated
+        result.append(updated)
+    if changed:
+        storage.save_combined_ads(slug, episode_id, all_ads_with_validation)
+    return result
+
+
 def _finalize_user_confirmed_bounds(
         slug, episode_id, ads_to_remove, all_ads_with_validation,
         confirmed_corrections=None, episode_duration=None):
@@ -471,10 +577,10 @@ def _finalize_user_confirmed_bounds(
         return ads_to_remove
     if confirmed_corrections is None:
         podcast = db.get_podcast_row(slug)
-        corrections = (db.get_confirmed_corrections(podcast['id'], episode_id)
-                       if podcast else [])
+        corrections = db.get_confirmed_corrections(podcast['id'], episode_id) if podcast else []
     else:
         corrections = confirmed_corrections
+    corrections = user_confirms(corrections)
     def matching_correction(marker):
         for corr in corrections or []:
             ratio = overlap_ratio(

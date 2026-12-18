@@ -18,6 +18,11 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+from database.settings import SETTINGS_REGISTRY
+
+# Sync run state is derived from the registry flag, so a new run-state key is declared once.
+RUN_STATE_SETTINGS = frozenset(key for key, spec in SETTINGS_REGISTRY.items() if spec.run_state)
+
 # Tables whose rows are deleted but whose schema is kept. search_index and
 # search_index_changes are placeholders so the TABLE_DDL coverage test passes;
 # snapshot.py drops them through DROPPED_TABLE_PREFIXES.
@@ -29,7 +34,7 @@ _EMPTIED = (
     '_orphaned_audio_fingerprints', 'episode_feed_details', 'episode_snap_stats',
     'episode_detection_markers',
     'audio_fingerprint_matches', 'deferred_upgrade_steps', 'community_pattern_snapshots', 'community_outbox',
-    'pattern_cut_log', 'community_activity', 'community_sponsors',
+    'gpodder_pushed', 'abs_podcasts', 'abs_pushed', 'pattern_cut_log', 'community_activity', 'community_sponsors',
 )
 
 # Dropped before export; startup recreates them.
@@ -39,7 +44,7 @@ DROPPED_TABLE_PREFIXES = ('search_index',)
 _DROP = {
     'podcasts': (
         'download_user_agent_override', 'feed_user_agent_override',
-        'detection_notes', 'chapter_notes', 'last_refresh_error',
+        'detection_notes', 'chapter_notes', 'last_refresh_error', 'backfill_pending',
     ),
     'episodes': ('error_message', 'sb_last_error', 'quality_notes', 'chapters_regen_error'),
     'processing_history': ('error_message', 'log_file'),
@@ -192,6 +197,7 @@ _ALLOW_GENERAL = (
     'podping_enabled', 'only_expose_processed_default',
     'feed_itunes_block', 'require_manual_approval_default',
     'whats_new_on_upgrade', 'detect_show_segments', 'snip_short_asks', 'hold_for_review',
+    'precise_cut_edges',
     'seed_sponsors_detection',
     'seed_sponsors_verification', 'seed_sponsors_reviewer',
     'seed_sponsors_resurrect', 'text_recurrence_hints', 'ad_addressing_mode',
@@ -199,7 +205,8 @@ _ALLOW_GENERAL = (
     'transition_threshold_db', 'min_cut_confidence', 'vtt_transcripts_enabled',
     'chapters_enabled', 'chapters_mode', 'chapters_in_notes',
     'date_format', 'time_format', 'week_start', 'reasoning_fallback_level',
-    'review_links_in_notes', 'skip_second_pass',
+    'review_links_in_notes', 'processing_summary_in_notes', 'use_publisher_assets',
+    'skip_second_pass',
     'transcript_differential_enabled', 'differential_fetch_mode',
     'ad_chapters_include_held', 'ad_chapter_title_format',
     'ad_chapter_held_title_format', 'ad_chapter_resume_title',
@@ -220,13 +227,14 @@ _ALLOW_WHISPER = ('whisper_model', 'whisper_language')
 _ALLOW_VAD = (
     'vad_gap_detection_enabled', 'vad_gap_start_min_seconds',
     'vad_gap_mid_min_seconds', 'vad_gap_tail_min_seconds',
+    'vad_gap_cut_speechless_adjacent',
     'min_content_between_ads_seconds', 'ad_detection_exclude_start_seconds',
     'max_ad_duration_seconds', 'max_ad_duration_confirmed_seconds',
-    'max_llm_window_ad_seconds',
+    'max_llm_window_ad_seconds', 'max_uncorroborated_cut_share',
 )
 
 _ALLOW_LLM_PROVIDER = (
-    'auto_process_enabled', 'auto_process_max_age_hours',
+    'auto_process_enabled', 'auto_process_max_age_hours', 'feed_add_backfill_count',
     'download_history_enabled', 'download_geo_lookup_enabled',
     'download_history_retention_days', 'artwork_watermark_enabled',
     'artwork_badge_position', 'audio_bitrate', 'audio_encoder_compression_level',
@@ -246,7 +254,8 @@ _ALLOW_AUDIO_CUE = (
     'audio_cue_prominence_db', 'audio_cue_min_confidence',
     'audio_cue_template_score', 'audio_cue_formant_atten_db',
     'audio_cue_snap_confidence', 'audio_cue_snap_lead_seconds',
-    'audio_cue_snap_lag_seconds', 'audio_cue_capture_min_seconds',
+    'audio_cue_snap_lag_seconds', 'audio_cue_block_reach_seconds',
+    'audio_cue_capture_min_seconds',
     'audio_cue_capture_max_seconds', 'audio_cue_capture_max_intro_seconds',
     'audio_cue_capture_max_outro_seconds', 'audio_cue_pair_confidence',
     'audio_cue_pair_min_break_seconds', 'audio_cue_pair_max_break_seconds',
@@ -270,6 +279,7 @@ _ALLOW_DETECTION_TUNING = (
     'learning_max_pattern_duration', 'differential_measured_corr_max',
     'dai_differential_overrides_keep', 'splice_veto_enabled', 'audio_analysis_enabled', 'splice_evidence_enabled',
     'differential_hold_min_seconds', 'held_widen_seconds',
+    'cut_edge_pause_drop_db', 'cut_edge_crossfade_ms',
 )
 
 _ALLOW_STAGE_TUNABLES = (
@@ -288,14 +298,17 @@ DEMO_SETTINGS_ALLOW: frozenset[str] = frozenset(
 # Registry keys neither allowed nor matched by the credential/URL deny regex,
 # dropped on purpose (provider/model/failover wiring, spend and rate limits,
 # per-operator identifiers, runtime state). The demo uses registry defaults.
-DEMO_SETTINGS_EXCLUDE: frozenset[str] = frozenset({
+DEMO_SETTINGS_EXCLUDE: frozenset[str] = RUN_STATE_SETTINGS | frozenset({
     # Pattern server consent, schedule and sync state
     'community_server_url', 'community_sync_frequency', 'community_sync_slot', 'community_consent',
     'community_instance_id',
-    'community_sync_cursor', 'community_sync_full_pending', 'community_sync_last_success_at',
-    'community_sync_last_changed', 'community_sync_retry_at', 'community_ad_scopes_version',
-    'community_sync_languages', 'community_server_reachable', 'community_server_checked_at',
-    'community_server_contract', 'community_server_contract_checked_at', 'community_server_hold_until', 'community_server_hold_since', 'community_server_changed',
+    # gPodder sync settings and run state; the demo never syncs
+    'gpodder_enabled', 'gpodder_server_url', 'gpodder_username', 'gpodder_device_id',
+    'gpodder_target_devices', 'gpodder_sync_subscribed', 'gpodder_sync_youtube', 'gpodder_sync_local',
+    'gpodder_sync_recents', 'gpodder_replace_originals', 'gpodder_settle_seconds', 'gpodder_full_check_hours',
+    # Audiobookshelf sync settings and run state; the demo never syncs
+    'abs_enabled', 'abs_server_url', 'abs_library_id', 'abs_folder_id', 'abs_sync_subscribed', 'abs_sync_youtube',
+    'abs_sync_local', 'abs_max_episodes_to_keep', 'abs_remove_on_delete',
     # Models and failover wiring
     'claude_model', 'verification_model', 'chapters_model', 'detection_provider',
     'verification_provider', 'chapters_provider', 'secondary_provider_enabled',
@@ -344,6 +357,7 @@ DEMO_SETTINGS_EXCLUDE: frozenset[str] = frozenset({
     'log_download_query', 'max_artwork_bytes', 'max_rss_bytes',
     'max_audio_download_mb', 'youtube_sb_watch_interval_hours',
     'youtube_sb_watch_max_days', 'youtube_sb_submit_enabled',
+    'youtube_sb_vote_enabled', 'youtube_sb_recheck_enabled',
     'youtube_ytdlp_version', 'youtube_ytdlp_last_update_at',
     'youtube_ytdlp_last_check_at', 'youtube_ytdlp_last_error',
     'provider_requests_per_min', 'provider_requests_per_day',

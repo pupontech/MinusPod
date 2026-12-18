@@ -21,6 +21,8 @@ import CopyButton from '../components/CopyButton';
 import DropdownMenu from '../components/DropdownMenu';
 import EpisodeList from '../components/EpisodeList';
 import EpisodeRowActions from '../components/EpisodeRowActions';
+import { useLlmEnabled } from '../hooks/useLlmEnabled';
+import { fullReprocessTitle } from '../utils/reprocessMenu';
 import { SkeletonPageHeader, SkeletonRows } from '../components/Skeleton';
 import { Pagination } from '../components/Pagination';
 import FeedTypeBadge from '../components/FeedTypeBadge';
@@ -130,6 +132,9 @@ function FeedDetail() {
   // Anchor row for shift-click range selection; reset wherever selection is.
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  // A bulk reprocess on a pass-through feed asks first: it runs the full pipeline on every selected episode.
+  const [reprocessConfirm, setReprocessConfirm] = useState<BulkAction | null>(null);
+  const llmEnabled = useLlmEnabled();
   // Feed deletion requires an explicit confirmation.
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -427,6 +432,10 @@ function FeedDetail() {
     ['completed', 'failed', 'permanently_failed', 'deferred'].includes(ep.status)
   ).length;
   const hasSelection = effectiveSelectedIds.size > 0;
+  const requestBulkReprocess = (action: BulkAction) => {
+    if (feed?.processingMode === 'passthrough') setReprocessConfirm(action);
+    else bulkMutation.mutate({ action });
+  };
   const selectionOverLimit = effectiveSelectedIds.size > 500;
   const selectionBusy = bulkMutation.isPending || passthroughMutation.isPending || selectionOverLimit;
   const selectionTruncated = matchedSelection?.scope === selectionScope && matchedSelection.truncated;
@@ -905,13 +914,13 @@ function FeedDetail() {
                   triggerClassName={`${btnBase} ${btnPrimary} w-full sm:w-auto`}
                   disabled={selectionBusy}
                   items={[
-                    { title: 'Reprocess', onClick: () => bulkMutation.mutate({ action: 'reprocess' }) },
-                    { title: 'Full reprocess', onClick: () => bulkMutation.mutate({ action: 'reprocess_full' }) },
+                    { title: 'Reprocess', onClick: () => requestBulkReprocess('reprocess') },
+                    { title: fullReprocessTitle(feedType, llmEnabled), onClick: () => requestBulkReprocess('reprocess_full') },
                     {
                       title: 'Re-detect ads',
                       subtitle: 'Uses existing transcripts',
                       tooltip: 'Re-detect ads using existing transcripts (skips re-transcription)',
-                      onClick: () => bulkMutation.mutate({ action: 'reprocess_llm' }),
+                      onClick: () => requestBulkReprocess('reprocess_llm'),
                     },
                   ]}
                 />
@@ -968,6 +977,7 @@ function FeedDetail() {
                 status={ep.status}
                 jobState={ep.jobState}
                 hasBeenProcessed={ep.hasBeenProcessed}
+                transcriptAvailable={ep.transcriptAvailable}
                 feedType={feed.feedType}
                 processingMode={feed.processingMode}
               />
@@ -1010,6 +1020,19 @@ function FeedDetail() {
         </div>
       ))}
 
+      {reprocessConfirm && (
+        <ConfirmModal
+          title={`Process ${effectiveSelectedIds.size} episode${effectiveSelectedIds.size > 1 ? 's' : ''}?`}
+          confirmLabel="Process" busyLabel="Processing..." destructive={false} pending={bulkMutation.isPending}
+          onCancel={() => setReprocessConfirm(null)}
+          onConfirm={() => bulkMutation.mutate({ action: reprocessConfirm }, { onSettled: () => setReprocessConfirm(null) })}
+        >
+          <p>
+            This feed is pass-through. Each episode will be processed instead.
+          </p>
+        </ConfirmModal>
+      )}
+
       {showBulkDeleteConfirm && (
         <Modal
           ariaLabel="Delete selected episodes"
@@ -1043,7 +1066,7 @@ function FeedDetail() {
           )}
         >
           <p className="p-4 text-sm text-muted-foreground">
-            This will delete processed audio files and reset selected episodes to discovered status. Episode records and processing history are preserved.
+            Deletes processed audio and resets the selected episodes to Discovered. Records and history are kept.
           </p>
         </Modal>
       )}

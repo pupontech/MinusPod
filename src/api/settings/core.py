@@ -6,6 +6,7 @@ from api import (
     api, log_request, json_response, error_response,
     get_database, coded_error_response, limiter,
 )
+from base_url import get_base_url
 from utils import preview_cache
 import community_consent
 import community_sync_engine
@@ -26,7 +27,7 @@ from config import (
     global_hold_for_review,
     ad_chapter_compat_view,
     MIN_CONTENT_BETWEEN_ADS_SECONDS,
-    MAX_AD_DURATION, MAX_AD_DURATION_CONFIRMED, MAX_AD_DURATION_WINDOW,
+    MAX_AD_DURATION, MAX_AD_DURATION_CONFIRMED, MAX_AD_DURATION_WINDOW, MAX_UNCORROBORATED_CUT_SHARE,
     get_env_backed_int, get_env_backed_str,
     MAX_ARTWORK_BYTES_MIN, MAX_ARTWORK_BYTES_MAX, MAX_RSS_BYTES_MIN,
     MAX_AUDIO_DOWNLOAD_MB_MIN,
@@ -75,6 +76,7 @@ def _build_settings_payload():
         AUDIO_CUE_PROMINENCE_DB, AUDIO_CUE_MIN_CONFIDENCE,
         AUDIO_CUE_TEMPLATE_SCORE, AUDIO_CUE_SNAP_CONFIDENCE,
         AUDIO_CUE_SNAP_LEAD_SECONDS, AUDIO_CUE_SNAP_LAG_SECONDS,
+        AUDIO_CUE_BLOCK_REACH_SECONDS,
         AUDIO_CUE_FORMANT_ATTEN_DB,
         AUDIO_CUE_CAPTURE_MIN_SECONDS, AUDIO_CUE_CAPTURE_MAX_SECONDS,
         AUDIO_CUE_CAPTURE_MAX_INTRO_SECONDS, AUDIO_CUE_CAPTURE_MAX_OUTRO_SECONDS,
@@ -136,6 +138,10 @@ def _build_settings_payload():
         settings, 'chapters_in_notes', registry_default('chapters_in_notes')))
     review_links_in_notes = coerce_bool_setting(common._setting_value(
         settings, 'review_links_in_notes', registry_default('review_links_in_notes')))
+    processing_summary_in_notes = coerce_bool_setting(common._setting_value(
+        settings, 'processing_summary_in_notes', registry_default('processing_summary_in_notes')))
+    use_publisher_assets = coerce_bool_setting(common._setting_value(
+        settings, 'use_publisher_assets', registry_default('use_publisher_assets')))
     only_expose_processed_value = common._setting_value(
         settings, 'only_expose_processed_default',
         registry_default('only_expose_processed_default'))
@@ -210,7 +216,7 @@ def _build_settings_payload():
     opml_modified_url = opml_original_url = None
     if feed_auth_enabled and feed_auth_key:
         # Reuse the keyed-URL shaper so the ?key= convention lives in one place.
-        _opml_base = os.environ.get('BASE_URL', 'http://localhost:8000')
+        _opml_base = get_base_url(db)
         opml_modified_url = modified_feed_url(_opml_base, 'opml/modified.opml', feed_auth_key)
         opml_original_url = modified_feed_url(_opml_base, 'opml/original.opml', feed_auth_key)
 
@@ -240,6 +246,7 @@ def _build_settings_payload():
         return common._setting_value(settings, key, registry_default(key))
 
     auto_process_max_age_hours = _int_setting('auto_process_max_age_hours')
+    feed_add_backfill_count = _int_setting('feed_add_backfill_count')
     queue_manual_boost = _int_setting('queue_manual_boost')
     queue_fresh_boost = _int_setting('queue_fresh_boost')
     queue_bulk_boost = _int_setting('queue_bulk_boost')
@@ -249,6 +256,8 @@ def _build_settings_payload():
 
     omit_temperature = coerce_bool_setting(common._setting_value(
         settings, 'omit_temperature', registry_default('omit_temperature')))
+    precise_cut_edges = coerce_bool_setting(common._setting_value(
+        settings, 'precise_cut_edges', registry_default('precise_cut_edges')))
     llm_json_schema_enabled = coerce_bool_setting(common._setting_value(
         settings, 'llm_json_schema_enabled', registry_default('llm_json_schema_enabled')))
 
@@ -369,6 +378,9 @@ def _build_settings_payload():
     whisper_compute_type = common._setting_value(settings, 'whisper_compute_type', default_whisper_compute_type)
     vad_gap_enabled_raw = common._setting_value(settings, 'vad_gap_detection_enabled', str(default_vad_gap_enabled).lower())
     vad_gap_enabled = str(vad_gap_enabled_raw).lower() in ('true', '1', 'yes')
+    vad_gap_cut_speechless = coerce_bool_setting(common._setting_value(
+        settings, 'vad_gap_cut_speechless_adjacent',
+        registry_default('vad_gap_cut_speechless_adjacent')))
 
     def _db_float(key, default):
         try:
@@ -385,6 +397,7 @@ def _build_settings_payload():
     max_ad_duration_confirmed = _db_float('max_ad_duration_confirmed_seconds',
                                           MAX_AD_DURATION_CONFIRMED)
     max_llm_window_ad = _db_float('max_llm_window_ad_seconds', MAX_AD_DURATION_WINDOW)
+    max_uncorroborated_cut_share = _db_float('max_uncorroborated_cut_share', MAX_UNCORROBORATED_CUT_SHARE)
 
     # Detection tuning (2.76.0): verification-miss hold/autocut confidence,
     # learning confidence floors, differential correlation/hold thresholds.
@@ -404,6 +417,10 @@ def _build_settings_payload():
         'differential_hold_min_seconds', registry_get_default('differential_hold_min_seconds'))
     held_widen_seconds = _db_float(
         'held_widen_seconds', registry_get_default('held_widen_seconds'))
+    cut_edge_pause_drop_db = _db_float(
+        'cut_edge_pause_drop_db', registry_get_default('cut_edge_pause_drop_db'))
+    cut_edge_crossfade_ms = _db_float(
+        'cut_edge_crossfade_ms', registry_get_default('cut_edge_crossfade_ms'))
 
     audio_bitrate = common._setting_value(settings, 'audio_bitrate', DEFAULT_AUDIO_BITRATE)
     audio_encoder_compression_level = common._setting_value(
@@ -589,6 +606,7 @@ def _build_settings_payload():
     audio_cue_snap_conf = _cue_num('audio_cue_snap_confidence', AUDIO_CUE_SNAP_CONFIDENCE)
     audio_cue_snap_lead = _cue_num('audio_cue_snap_lead_seconds', AUDIO_CUE_SNAP_LEAD_SECONDS)
     audio_cue_snap_lag = _cue_num('audio_cue_snap_lag_seconds', AUDIO_CUE_SNAP_LAG_SECONDS)
+    audio_cue_block_reach = _cue_num('audio_cue_block_reach_seconds', AUDIO_CUE_BLOCK_REACH_SECONDS)
     audio_cue_capture_min = _cue_num('audio_cue_capture_min_seconds', AUDIO_CUE_CAPTURE_MIN_SECONDS)
     audio_cue_capture_max = _cue_num('audio_cue_capture_max_seconds', AUDIO_CUE_CAPTURE_MAX_SECONDS)
     audio_cue_capture_max_intro = _cue_num('audio_cue_capture_max_intro_seconds', AUDIO_CUE_CAPTURE_MAX_INTRO_SECONDS)
@@ -634,6 +652,7 @@ def _build_settings_payload():
         'whisperModel': _sv('whisper_model', whisper_model),
         'autoProcessEnabled': _sv('auto_process_enabled', auto_process_enabled),
         'autoProcessMaxAgeHours': _sv('auto_process_max_age_hours', auto_process_max_age_hours),
+        'feedAddBackfillCount': _sv('feed_add_backfill_count', feed_add_backfill_count),
         'maxFeedEpisodes': _sv('max_feed_episodes', max_feed_episodes),
         'rssRefreshIntervalMinutes': _sv(
             'rss_refresh_interval_minutes', rss_refresh_interval_minutes),
@@ -705,6 +724,8 @@ def _build_settings_payload():
         'timeFormat': _sv('time_format', _display_setting(settings, 'time_format')),
         'weekStart': _sv('week_start', _display_setting(settings, 'week_start')),
         'reviewLinksInNotes': _sv('review_links_in_notes', review_links_in_notes),
+        'processingSummaryInNotes': _sv('processing_summary_in_notes', processing_summary_in_notes),
+        'usePublisherAssets': _sv('use_publisher_assets', use_publisher_assets),
         'skipSecondPass': _sv('skip_second_pass', skip_second_pass),
         'transcriptDifferentialEnabled': _sv(
             'transcript_differential_enabled', transcript_differential_enabled),
@@ -736,6 +757,7 @@ def _build_settings_payload():
         'llmProvider': _sv('llm_provider', llm_provider),
         'llmEnabled': not llm_disabled(llm_provider),
         'omitTemperature': _sv('omit_temperature', omit_temperature),
+        'preciseCutEdges': _sv('precise_cut_edges', precise_cut_edges),
         'llmJsonSchemaEnabled': _sv('llm_json_schema_enabled', llm_json_schema_enabled),
         'openaiBaseUrl': _sv('openai_base_url', openai_base_url),
         'pricingSourceMode': _sv('pricing_source_mode', pricing_source_mode),
@@ -809,6 +831,8 @@ def _build_settings_payload():
         'whisperLanguage': _sv('whisper_language', whisper_language),
         'whisperComputeType': _sv('whisper_compute_type', whisper_compute_type),
         'vadGapDetectionEnabled': _sv('vad_gap_detection_enabled', vad_gap_enabled),
+        'vadGapCutSpeechlessAdjacent': _sv(
+            'vad_gap_cut_speechless_adjacent', vad_gap_cut_speechless),
         'vadGapStartMinSeconds': _sv('vad_gap_start_min_seconds', vad_gap_start),
         'vadGapMidMinSeconds': _sv('vad_gap_mid_min_seconds', vad_gap_mid),
         'vadGapTailMinSeconds': _sv('vad_gap_tail_min_seconds', vad_gap_tail),
@@ -819,6 +843,7 @@ def _build_settings_payload():
         'maxAdDurationConfirmedSeconds': _sv('max_ad_duration_confirmed_seconds',
                                              max_ad_duration_confirmed),
         'maxLlmWindowAdSeconds': _sv('max_llm_window_ad_seconds', max_llm_window_ad),
+        'maxUncorroboratedCutShare': _sv('max_uncorroborated_cut_share', max_uncorroborated_cut_share),
         'audioCueDetectionEnabled': _sv('audio_cue_detection_enabled', audio_cue_enabled),
         'audioCueFreqMinHz': _sv('audio_cue_freq_min_hz', audio_cue_freq_min),
         'audioCueFreqMaxHz': _sv('audio_cue_freq_max_hz', audio_cue_freq_max),
@@ -831,6 +856,7 @@ def _build_settings_payload():
         'audioCueSnapConfidence': _sv('audio_cue_snap_confidence', audio_cue_snap_conf),
         'audioCueSnapLeadSeconds': _sv('audio_cue_snap_lead_seconds', audio_cue_snap_lead),
         'audioCueSnapLagSeconds': _sv('audio_cue_snap_lag_seconds', audio_cue_snap_lag),
+        'audioCueBlockReachSeconds': _sv('audio_cue_block_reach_seconds', audio_cue_block_reach),
         'audioCueCaptureMinSeconds': _sv('audio_cue_capture_min_seconds', audio_cue_capture_min),
         'audioCueCaptureMaxSeconds': _sv('audio_cue_capture_max_seconds', audio_cue_capture_max),
         'audioCueCaptureMaxIntroSeconds': _sv('audio_cue_capture_max_intro_seconds', audio_cue_capture_max_intro),
@@ -862,6 +888,8 @@ def _build_settings_payload():
         'differentialMeasuredCorrMax': _sv('differential_measured_corr_max', differential_measured_corr_max),
         'differentialHoldMinSeconds': _sv('differential_hold_min_seconds', differential_hold_min_seconds),
         'heldWidenSeconds': _sv('held_widen_seconds', held_widen_seconds),
+        'cutEdgePauseDropDb': _sv('cut_edge_pause_drop_db', cut_edge_pause_drop_db),
+        'cutEdgeCrossfadeMs': _sv('cut_edge_crossfade_ms', cut_edge_crossfade_ms),
         'daiDifferentialOverridesKeep': _sv(
             'dai_differential_overrides_keep', dai_differential_overrides_keep),
         'spliceVetoEnabled': _sv('splice_veto_enabled', splice_veto_enabled),

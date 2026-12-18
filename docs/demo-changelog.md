@@ -6,18 +6,23 @@ This file tracks the hosted demo and its tooling, which are separate from the se
 
 ### Added
 
+- The demo answers `/settings/gpodder` with the sync off state when a snapshot has no recording, and its writes answer 403 like every other settings write.
+- The demo export allowlist empties the new `gpodder_pushed` table and excludes the `gpodder_*` settings, so the demo shows gPodder sync off.
 - The demo export allowlist empties the new `community_sponsors` table (the cached AdSieve sponsor list), so the demo shows its sync off state.
-- The crawl visits `/patterns?tab=sponsors&source=adsieve`. The Sponsors tab requests the AdSieve sponsor list (`/community-patterns/network-sponsors`) only under that filter, and the coverage check would otherwise flag the route. The demo answers that route and `/community-patterns/network-stats` with the sync off state when a snapshot has no recording, so the AdSieve option and the Network group show an explanation and no error.
+- The crawl visits `/patterns?tab=sponsors&source=adsieve`. The Sponsors tab requests the AdSieve sponsor list (`/community-patterns/network-sponsors`) only under that filter, and the coverage check would otherwise flag the route. The demo answers that route and `/community-patterns/network-stats` with the sync off state when a snapshot has no recording. The AdSieve option and the Network group therefore show an explanation and no error.
+- The demo export allowlist carries the `vad_gap_cut_speechless_adjacent` setting, next to the other VAD gap settings.
 - The demo export allowlist carries the `youtube_ceiling_llm_fallback` setting, next to `youtube_llm_fallback`.
 - The demo export allowlist carries the `reasoning_fallback_level` setting, next to the other ad-detection tunables.
+- The demo export allowlist carries the `audio_cue_block_reach_seconds` setting, next to the other audio cue tunables.
 - The demo answers the new pattern audio routes (`/patterns/{id}/audio` and `/patterns/{id}/audio/matches`) and `/stats/audio-matching`, so the Audio section, Recent matches and the Audio matching stats tiles render in the hosted demo. A route with no recorded fixture gets empty data. Audio playback is disabled in the demo.
 - The demo answers `/stats/adsieve` with the not-chosen state, so the Stats page AdSieve section renders its explanation.
 
 ### Changed
 
+- The coverage check allows `/settings/gpodder/devices`, which Settings requests only on Refresh list with sync configured. The demo answers it with an empty device list.
 - The coverage check allows `/community-patterns/network-stats`. The Stats page mounts the Network group only when AdSieve is enabled, and the demo reports AdSieve as not chosen, so the crawl never requests it.
 - The crawl no longer requests `/feeds/{slug}/tags`, because the route is gone. The two crawl tests that used it as their example path now use `/feeds/{slug}/ad-distribution`.
-- The snapshot export excludes the AdSieve consent, instance ID, server URL, sync schedule, cursor, language, reachability, contract and rate limit hold settings, so the demo starts with registry defaults and no AdSieve state.
+- The snapshot export excludes the AdSieve consent, instance ID, server URL, sync schedule, cursor, language, reachability, contract and rate limit hold settings. The demo therefore starts with registry defaults and no AdSieve state.
 - The snapshot export empties the new `community_outbox` table, which holds queued AdSieve votes and submissions.
 - The demo status stub reports `patternServer: null`, so the demo shows no AdSieve row in System health and no rate limit message. The consent prompt never shows in the demo.
 - The coverage check allows `/community-patterns/outbox`, which the export dialog polls only after a submission. It also allows `/settings/community-sync/instance-id`, which Settings reads only when Show is pressed on an instance ID. The new write routes (`/community-patterns/sync`, `/community-patterns/submit`, `/community-patterns/all`, `/patterns/{id}/vote` and `PUT /settings/community-sync`) fall under the demo's refusal of every write, so none reaches the server.
@@ -25,6 +30,7 @@ This file tracks the hosted demo and its tooling, which are separate from the se
 - The crawl only clicks disclosures that are visible. Hidden duplicates (the Stats usage table and its phone card list both render) each cost a click timeout, which pushed the fixture check past its 45 minute limit. Each route now has a 2 minute budget and the whole crawl 32 minutes, and the crawl logs the time of every route.
 - The crawl opens the ad review editor from the episode tab that shows it. Inactive episode tabs stay mounted but hidden, so the old first-match click timed out on a hidden button and failed the episode routes.
 - The coverage check allows `/auth/tokens`, which the Settings page requests only when a password is set and the demo has none.
+- The coverage check allows `/setup/state`, which Settings requests only when a password is set and the demo has none. It also allows `/setup/encryption-key`, which Settings requests only when Show encryption key is pressed. The demo build never asks for the setup state, so Security shows no key row or reminder, and the demo answers the key route with 403.
 - The snapshot export empties the new `api_tokens` table, so no API token hash reaches the demo database.
 - The demo's Needs review filter and count cover only held detections, matching the app. Uncut detections are under Not cut.
 - The snapshot export also empties `episode_detection_markers`, the per-episode marker cache behind the Detected ads and Ad review lists.
@@ -83,7 +89,7 @@ This file tracks the hosted demo and its tooling, which are separate from the se
 - Demo build: model dropdowns list every provider's models in every slot. The live instance only lists models for slots that hold a key, so the recorder now takes the union across slots per provider.
 - Demo build: the API explorer is readable on dark themes. Its panel stays white with dark text.
 - The demo crawl and HAR converter no longer keep 429 responses. The crawl exits 1 on a throttled response and the converter skips and counts them, so a throttled run never produces fixtures.
-- The demo crawl dismisses the What's new dialog, so clicks reach the page and the ad editor opens, and it no longer stalls for 30 seconds on the ad editor button. It also skips menu triggers when expanding sections.
+- The demo crawl dismisses the What's new dialog, so clicks reach the page and the ad editor opens. The crawl no longer stalls for 30 seconds on the ad editor button. It also skips menu triggers when expanding sections.
 - The demo leak check no longer fires on key prefixes inside words (such as `sk-` in a URL slug containing "disk-"). The Anthropic, OpenRouter and JWT patterns now need a non-alphanumeric character before the prefix, as the OpenAI pattern did.
 - The demo build accepts a pasted Cloudflare Web Analytics snippet as well as a bare token for `VITE_CF_BEACON_TOKEN`.
 - The demo artwork staging skips a file it cannot decode and names it in the log, instead of failing the whole build on one bad download.
@@ -93,5 +99,5 @@ This file tracks the hosted demo and its tooling, which are separate from the se
 
 ### Added
 
-- Demo mode build. `VITE_DEMO=1` (or `npm run build:demo`) builds the frontend as a read-only hosted demo. The UI runs against recorded API fixtures served by a service worker. Writes return 403 with a visible notice, requests for data the snapshot does not hold say so instead of answering with something else, and audio playback is disabled with an explanation. Artwork is bundled, podcast search calls iTunes directly, and an in-app API explorer replaces the backend docs page. Normal builds are unchanged.
-- Demo snapshot and crawl tooling under `scripts/demo/`. A scrubbed copy of a live database is served by a local backend, a Playwright crawl records every UI route into the fixtures the demo build replays, and a GET-only recorder adds provider settings, peaks and artwork from the live instance. A leak check scans the output for hostnames, IPs and feed keys before it is published.
+- Demo mode build. `VITE_DEMO=1` (or `npm run build:demo`) builds the frontend as a read-only hosted demo. The UI runs against recorded API fixtures served by a service worker. Writes return 403 with a visible notice. Requests for data the snapshot does not hold say so instead of answering with something else. Audio playback is disabled with an explanation. Artwork is bundled, podcast search calls iTunes directly, and an in-app API explorer replaces the backend docs page. Normal builds are unchanged.
+- Demo snapshot and crawl tooling under `scripts/demo/`. A scrubbed copy of a live database is served by a local backend. A Playwright crawl records every UI route into the fixtures the demo build replays. A GET-only recorder adds provider settings, peaks and artwork from the live instance. A leak check scans the output for hostnames, IPs and feed keys before it is published.

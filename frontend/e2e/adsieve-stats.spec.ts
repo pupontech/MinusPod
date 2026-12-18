@@ -20,14 +20,15 @@ async function mockApi(page: Page, state: State) {
   await page.route('**/api/v1/**', async (route: Route) => {
     const p = new URL(route.request().url()).pathname.replace(/^.*\/api\/v1/, '');
     let status = 200;
-    let body: unknown = {};
+    let body: unknown;
     if (p === '/stats/adsieve') {
       if (state === 'error') { status = 500; body = { error: 'boom' }; } else body = STATS(state);
     } else if (p === '/settings/community-sync' || p === '/community-patterns/sync-status') {
       body = syncStatus(state === 'error' ? 'contribute' : state);
     } else if (p === '/feeds') body = { feeds: [] };
     else if (sharedStub(p) !== undefined) body = sharedStub(p);
-    else { status = 503; body = { error: 'not mocked' }; }
+    // 404, not 503: the client retries a 503 with backoff, which holds the page skeleton for about 4 s.
+    else { status = 404; body = { error: 'not mocked' }; }
     await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
   });
 }
@@ -51,7 +52,7 @@ for (const { width, scale } of CASES) {
         else if (state === 'neither') await expect(section.getByRole('link', { name: 'Open AdSieve settings' })).toBeVisible();
         else {
           await expect(section.getByText('Ads cut by AdSieve patterns')).toBeVisible();
-          expect(await section.getByRole('heading', { level: 3 }).count()).toBe(state === 'contribute' ? 7 : 5);
+          expect(await section.getByRole('heading', { level: 3 }).count()).toBe(state === 'contribute' ? 8 : 7);
         }
         await section.scrollIntoViewIfNeeded();
         await section.evaluate((el) => window.scrollTo({ top: el.getBoundingClientRect().top + window.scrollY - 90, behavior: 'instant' }));
@@ -70,7 +71,8 @@ for (const { width, scale } of CASES) {
           const group = section.getByRole('heading', { level: 3, name: 'Patterns from AdSieve' }).locator('..');
           const tops = await group.locator('div.row-span-3 > div:nth-child(2)').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
           expect(tops).toHaveLength(3);
-          if (width >= 640) expect(new Set(tops).size, `value rows at ${tops.join(', ')}`).toBe(1);
+          if (width >= 1024) expect(new Set(tops).size, `value rows at ${tops.join(', ')}`).toBe(1);
+          else expect(tops[0], `first two value rows at ${tops.join(', ')}`).toBe(tops[1]);
           await group.evaluate((el) => window.scrollTo({ top: el.getBoundingClientRect().top + window.scrollY - 90, behavior: 'instant' }));
           await shoot(page, `stats-adsieve-${width}-${scale}`, 'pass5');
         }

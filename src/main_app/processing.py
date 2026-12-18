@@ -11,7 +11,7 @@ from ad_validator import user_trimmed_keep_ranges
 import audio_peaks
 from audio_processor import AudioProcessor
 from cancel import (
-    CANCEL_EXCEPTIONS, ProcessingCancelled, ProcessingOwnershipLost, _check_cancel,
+    STOP_EXCEPTIONS, ProcessingCancelled, ProcessingHardTimeout, ProcessingOwnershipLost, _check_cancel,
     _cancel_events, _cancel_events_lock,
 )
 
@@ -22,6 +22,7 @@ from utils.pattern_catalog import pattern_catalog_scope
 from whisper_pool import get_pool, is_background_follower
 from config import (
     PROCESSING_MODE_PASSTHROUGH,
+    PROCESSING_MODE_SPONSORBLOCK,
     PROCESSING_MODE_SKIP_DETECTION,
     PROCESSING_MODE_CUE_ONLY,
     CUE_ONLY_SAFETY_HOLD_NEW,
@@ -30,16 +31,18 @@ from config import (
     count_not_cut, is_pending_review, is_keep_like,
     resolve_processing_mode,
     resolve_skip_second_pass,
+    resolve_use_publisher_assets,
     resolve_skip_transcription, skip_transcription_error,
     resolve_cue_only_safety,
     cue_only_missing_roles_for_feed,
     resolve_max_ad_duration_override,
     resolve_ad_detection_exclude_start_seconds,
     resolve_cue_gated_approval, resolve_feed_cue_settings, resolve_hold_for_review,
-    coerce_bool_setting,
+    coerce_bool_setting, resolve_max_uncorroborated_cut_share, resolve_precise_cut_edges,
+    resolve_cut_edge_pause_drop_db, resolve_edge_crossfade_s, resolve_whisper_device,
 )
 
-from database.podcasts import display_dai_platform, has_upstream_audio, is_youtube_feed
+from database.podcasts import display_dai_platform, is_youtube_feed
 from llm_client import (
     start_episode_token_tracking, get_effective_provider, llm_disabled,
 )
@@ -58,106 +61,23 @@ from reprocess_modes import (
 )
 
 from utils.constants import (
-    CANCELED_ERROR_MESSAGE, EpisodeStatus, REPROCESS_SOURCE_POLICY,
+    EpisodeStatus, REPROCESS_SOURCE_POLICY, REPROCESS_SOURCE_SB_RECHECK,
 )
 
-from utils.episode_paths import episode_relative_path, published_episode_version
 from utils.gpu import get_available_memory_gb
 from utils.memory import trim_idle_memory
 
 audio_logger = logging.getLogger('podcast.audio')
 
 from main_app.episode_context import EpisodeContext
-from main_app.pipeline import common, transcribe, signals, detect, review, cuts, keep_rules, verify, publish, finalize, admission, failure, recut
+from main_app import hard_timeout
+from main_app.pipeline import cancel_outcome, common, transcribe, signals, detect, review, cuts, keep_rules, verify, publish, finalize, admission, failure, recut
 from main_app.pipeline import sponsorblock as sb_stage
 # Stage modules resolve every singleton through this module (pipeline.shared).
 from main_app import (db, storage, transcriber, ad_detector, audio_processor,
                       status_service, shutdown_event)
 # Patch surface: tests rebind processing.<name>; pipeline.shared proxies read it here.
 from main_app import audio_analyzer, sponsor_service, pattern_service  # noqa: F401
-
-
-def _cleanup_cancelled_processing_output(slug, episode_id, run_id, queue,
-                                         episode_at_start, keep_original):
-    """Return whether the run remains owned and its replacement is published."""
-    if not queue.owns(run_id, allow_cancel_requested=True):
-        return False, False
-
-    current_episode = db.get_episode(slug, episode_id)
-    if current_episode is None:
-        return False, False
-
-    rows = (episode_at_start or {}, current_episode)
-    versions = []
-    for row in rows:
-        if row.get('processed_file'):
-            version = published_episode_version(row)
-            if version is None:
-                audio_logger.warning(
-                    f"[{slug}:{episode_id}] Skipping cancelled-output cleanup: "
-                    "processed-file metadata is invalid"
-                )
-                return queue.owns(run_id, allow_cancel_requested=True), False
-            versions.append(version)
-        else:
-            versions.append(None)
-
-    previous_version, current_version = versions
-    if previous_version is not None and not current_episode.get('processed_file'):
-        audio_logger.warning(
-            f"[{slug}:{episode_id}] Skipping cancelled-output cleanup: "
-            "published-file metadata disappeared during the run"
-        )
-        return queue.owns(run_id, allow_cancel_requested=True), False
-
-    replacement_version = transcribe._next_processed_version(episode_at_start or {})
-    replacement_rel = episode_relative_path(episode_id, replacement_version)
-    if (current_version == replacement_version
-            and current_episode.get('processed_file') == replacement_rel):
-        return True, True
-
-    if (current_version is not None
-            and current_version not in {previous_version, replacement_version}):
-        audio_logger.warning(
-            f"[{slug}:{episode_id}] Skipping cancelled-output cleanup: "
-            "published version changed during the run"
-        )
-        return queue.owns(run_id, allow_cancel_requested=True), False
-
-    if previous_version is None and current_version is None:
-        rows_never_published = all(
-            not row.get('processed_file')
-            and not row.get('processed_at')
-            and row.get('status') != EpisodeStatus.PROCESSED.value
-            and (row.get('processed_version') is None
-                 or (type(row.get('processed_version')) is int
-                     and row.get('processed_version') == 0))
-            for row in rows
-        )
-        if not rows_never_published:
-            audio_logger.warning(
-                f"[{slug}:{episode_id}] Skipping cancelled-output cleanup: "
-                "publication metadata is incomplete"
-            )
-            return queue.owns(run_id, allow_cancel_requested=True), False
-        storage.delete_processed_file(
-            slug, episode_id, keep_original=keep_original,
-            can_delete=lambda: queue.owns(
-                run_id, allow_cancel_requested=True),
-        )
-        return queue.owns(run_id, allow_cancel_requested=True), False
-
-    replacement_path = storage.get_episode_path(
-        slug, episode_id, version=replacement_version)
-    if replacement_path.exists():
-        if not queue.owns(run_id, allow_cancel_requested=True):
-            return False, False
-        replacement_path.unlink()
-        audio_logger.info(
-            f"[{slug}:{episode_id}] Removed cancelled replacement audio: "
-            f"{replacement_path.name}"
-        )
-    return True, False
 
 
 _trim_lock = threading.Lock()
@@ -178,7 +98,8 @@ def _process_episode_background(slug, episode_id, original_url, title, podcast_n
     """Background thread wrapper for process_episode with queue management."""
     ctx = run_context.begin(slug, episode_id, run_id=run_id)
     ctx.llm_cancel_check = lambda: _check_cancel(cancel_event, slug, episode_id, run_id)
-    ctx.llm_cancel_exceptions = CANCEL_EXCEPTIONS
+    ctx.llm_cancel_exceptions = STOP_EXCEPTIONS
+    ctx.arm_deadline()
     queue = ProcessingQueue()
     start_time = time.time()
     # The run log is bracketed here, not inside process_episode: the fallback
@@ -187,38 +108,33 @@ def _process_episode_background(slug, episode_id, original_url, title, podcast_n
     recorder = finalize._start_run_log(slug, episode_id)
     episode_at_start = None
     try:
-        episode_at_start = db.get_episode(slug, episode_id)
+        episode_at_start = ctx.episode_at_start = db.get_episode(slug, episode_id)
         # Both detection passes read the active pattern catalog once per run.
         with pattern_catalog_scope():
             process_episode(slug, episode_id, original_url, title, podcast_name,
                             description, artwork_url, published_at,
                             cancel_event=cancel_event, run_id=run_id)
-    except ProcessingCancelled:
-        # Clear any transaction the aborted run left open so the status
-        # reset below writes on a clean connection (issue #566).
-        db.clear_leaked_transaction(audio_logger, 'episode processing (cancel)')
+    except ProcessingHardTimeout as exc:
+        ctx.disarm_deadline()
+        db.clear_leaked_transaction(audio_logger, 'episode processing (hard timeout)')
         if queue.owns(run_id, allow_cancel_requested=True):
-            audio_logger.info(f"[{slug}:{episode_id}] Cancelled - cleaning up partial files")
-            try:
-                podcast_row = db.get_podcast_row(slug)
-                still_owned, replacement_published = (
-                    _cleanup_cancelled_processing_output(
-                        slug, episode_id, run_id, queue, episode_at_start,
-                        keep_original=not has_upstream_audio(podcast_row)))
-            except Exception as cleanup_err:
-                audio_logger.warning(f"[{slug}:{episode_id}] Failed to clean up partial file: {cleanup_err}")
-                still_owned = queue.owns(run_id, allow_cancel_requested=True)
-                replacement_published = False
-            try:
-                if still_owned and queue.owns(run_id, allow_cancel_requested=True):
-                    if not replacement_published:
-                        db.upsert_episode(
-                            slug, episode_id, status=EpisodeStatus.PENDING.value,
-                            error_message=CANCELED_ERROR_MESSAGE,
-                            rate_limited_since=None)
-                    status_service.complete_job(slug, episode_id, run_id=run_id)
-            except Exception as db_err:
-                audio_logger.warning(f"[{slug}:{episode_id}] Failed to reset status after cancel: {db_err}")
+            audio_logger.error(f"[{slug}:{episode_id}] {exc}; cleaning up partial files")
+            _, replacement_published = cancel_outcome.remove_partial_output(
+                slug, episode_id, run_id, queue, episode_at_start)
+            if replacement_published:
+                audio_logger.warning(
+                    f"[{slug}:{episode_id}] The replacement was already published; leaving the episode as is")
+            else:
+                try:
+                    failure._handle_processing_failure(
+                        slug, episode_id, title, podcast_name,
+                        db.get_episode(slug, episode_id), exc, start_time)
+                except Exception as handler_err:
+                    audio_logger.error(f"[{slug}:{episode_id}] Failed to handle failure: {handler_err}")
+        else:
+            audio_logger.error(f"[{slug}:{episode_id}] Stopping without publishing: {exc}")
+    except ProcessingCancelled:
+        cancel_outcome.finish_cancelled(slug, episode_id, run_id, queue, episode_at_start)
     except ProcessingOwnershipLost as exc:
         audio_logger.error("[%s:%s] Stopping without publishing: %s", slug, episode_id, exc)
     except Exception as e:
@@ -233,6 +149,9 @@ def _process_episode_background(slug, episode_id, original_url, title, podcast_n
             episode_data = db.get_episode(slug, episode_id)
             failure._handle_processing_failure(slug, episode_id, title, podcast_name,
                                        episode_data, e, start_time)
+        except ProcessingCancelled:
+            # The failure handler's ownership check saw the cancel: a child killed by it is a cancel, not a failure.
+            cancel_outcome.finish_cancelled(slug, episode_id, run_id, queue, episode_at_start)
         except Exception as handler_err:
             audio_logger.error(f"[{slug}:{episode_id}] Failed to handle failure: {handler_err}")
     finally:
@@ -248,9 +167,10 @@ def _process_episode_background(slug, episode_id, original_url, title, podcast_n
         _trim_when_drained(queue)
 
 
-def start_background_processing(slug, episode_id, original_url, title, podcast_name, description, artwork_url, published_at=None):
+def start_background_processing(slug, episode_id, original_url, title, podcast_name, description, artwork_url,
+                                published_at=None, lane=None):
     """
-    Start processing in background thread.
+    Start processing in background thread. The dispatcher passes the lane its claim used; a direct start resolves it.
 
     Returns:
         Tuple of (started: bool, reason: str)
@@ -276,7 +196,7 @@ def start_background_processing(slug, episode_id, original_url, title, podcast_n
     get_pool().refresh()
 
     # Check if already processing this episode
-    if queue.is_processing(slug, episode_id):
+    if queue.is_processing(slug, episode_id) or hard_timeout.has_live_orphan(slug, episode_id):
         return False, "already_processing"
 
     # Only the background leader runs episodes, so every per-run state and
@@ -302,10 +222,11 @@ def start_background_processing(slug, episode_id, original_url, title, podcast_n
         if any(is_queue_paused(db, provider, slot) for provider, slot in required_providers):
             return False, "rate_limit_paused"
 
-    # Check if queue is busy with another episode
-    run_id = queue.acquire(slug, episode_id, limit=get_pool().max_episodes, timeout=0)
+    # The lane is fixed here, once, and bounds only that lane's runs.
+    lane = lane or admission.resolve_admission_lane(slug, episode_id)
+    run_id = queue.acquire(slug, episode_id, lane=lane, main_limit=get_pool().max_episodes)
     if not run_id:
-        current = queue.get_current()
+        current = queue.get_current(lane)
         if current:
             return False, f"queue_busy:{current[0][0]}:{current[0][1]}"
         return False, "queue_busy"
@@ -404,6 +325,10 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
 
     episode_data = db.get_episode(slug, episode_id)
     reprocess_mode = episode_data.get('reprocess_mode') if episode_data else None
+    # precise_cut_edges: read once per episode, passed to every snap, repair and recut stage.
+    precise_cut_edges = resolve_precise_cut_edges(db)
+    cut_edge_pause_drop_db = resolve_cut_edge_pause_drop_db(db)
+    edge_crossfade_s = resolve_edge_crossfade_s(db, precise_cut_edges=precise_cut_edges)
     # Only 'full' skips the learned-pattern DB. 'reprocess', 'llm' (#349) and the
     # default first run all keep patterns; any new mode keeps them unless added here.
     # Under none the patterns are the only detectors, so a full reprocess keeps them.
@@ -416,10 +341,24 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
     # detections, no download/transcribe/detect/LLM. Branches before the full
     # pipeline; preconditions are enforced by the reprocess API.
     if reprocess_mode == 'recut':
+        # A SponsorBlock re-check recut adds the new marks and, on failure, leaves the served episode as it was.
+        sb_markers = sb_stage.take_recheck_markers(episode_data)
+        own_failure = (episode_data or {}).get('reprocess_source') != REPROCESS_SOURCE_SB_RECHECK
         recut_ok = recut._recut_episode(slug, episode_id, episode_title, podcast_name,
-                              episode_description, start_time, cancel_event)
+                              episode_description, start_time, cancel_event,
+                              owns_failure=own_failure, extra_markers=sb_markers,
+                              precise_cut_edges=precise_cut_edges,
+                              cut_edge_pause_drop_db=cut_edge_pause_drop_db,
+                              edge_crossfade_s=edge_crossfade_s)
         if recut_ok:
             sb_stage.stamp_recut(slug, episode_id)
+        if recut_ok:
+            if sb_markers or not own_failure:
+                sb_stage.finish_recheck(slug, episode_id)
+        elif not own_failure:
+            sb_stage.settle_failed_recheck(slug, episode_id, episode_data)
+        elif sb_markers:
+            sb_stage.release_recheck_markers(slug, episode_id)
         return recut_ok
 
     podcast_settings = db.get_podcast_by_slug(slug)
@@ -450,6 +389,8 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
     # and a transcript, but the detection stages and the cut are skipped.
     detection_mode = 'skip' if processing_mode == PROCESSING_MODE_SKIP_DETECTION else 'normal'
     skip_detection = detection_mode == 'skip'
+    # Publisher transcript and chapters apply only when detection is skipped.
+    publisher_assets = skip_detection and resolve_use_publisher_assets(db, podcast_settings)
 
     # Skip verification (#599): pass 1 still runs and cuts, the second LLM
     # sweep over its output does not.
@@ -555,8 +496,8 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
 
     try:
         audio_logger.info(f"[{slug}:{episode_id}] Starting: \"{episode_title}\"")
-        mem_info = get_available_memory_gb()
-        if mem_info is not None:
+        mem_info = get_available_memory_gb(resolve_whisper_device())
+        if mem_info is not None and mem_info[0] is not None:
             mem_val, mem_desc = mem_info
             audio_logger.info(f"[{slug}:{episode_id}] Available memory: {mem_val:.1f} GB ({mem_desc})")
         min_cut_confidence = common.get_min_cut_confidence()
@@ -628,7 +569,9 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
         detection_off = detection_mode == 'skip'
         # SponsorBlock-only marks are cut as given; nothing reads the signals.
         audio_analysis_skipped = sponsorblock_only and not cue_only
+        processed_mode = PROCESSING_MODE_SPONSORBLOCK if audio_analysis_skipped else processing_mode
         run_stats['audio_analysis_skipped'] = audio_analysis_skipped
+        run_stats['processed_mode'] = processed_mode
         try:
             audio_path, segments = transcribe._download_and_transcribe(
                 slug, episode_id, episode_url,
@@ -638,7 +581,9 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                 force_transcription=force_transcription,
                 outcome=transcribe_outcome,
                 preacquired_audio=yt_run.audio_path if yt_run else None,
-                preloaded_segments=yt_run.segments if yt_run else None)
+                preloaded_segments=yt_run.segments if yt_run else None,
+                sparse=precise_cut_edges,
+                publisher_transcript=publisher_assets)
         finally:
             # Recorded even when _download_and_transcribe raises (OOM exhaustion),
             # so the failure handler's history row keeps the batch/retry/device
@@ -655,6 +600,8 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
             run_stats['audio_analysis_skipped'] = True
         run_stats['transcript_source'] = transcribe_outcome.get(
             'transcript_source', 'none' if skip_transcription_active else 'whisper')
+        if publisher_assets and 'upstream_transcript' in transcribe_outcome:
+            run_stats['upstream_transcript'] = transcribe_outcome['upstream_transcript']
         _check_cancel(cancel_event, slug, episode_id)
 
         # Stage 1a: upstream transcript differential (best effort, bounded fetch).
@@ -769,6 +716,8 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                 podcast_description=podcast_description,
                 detection_notes=detection_notes,
                 episode_description=episode_description,
+                precise_cut_edges=precise_cut_edges,
+                cut_edge_pause_drop_db=cut_edge_pause_drop_db,
             )
 
             # ffprobe duration of the original audio: the single timebase for
@@ -778,6 +727,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                 episode_duration = segments[-1]['end'] if segments else 0
 
             run_stats['downloaded_duration'] = round(episode_duration, 2)
+            common.record_file_size(run_stats, 'original_size_bytes', audio_path)
             run_stats['transcript_segments'] = len(segments)
             # Found once: detection stage 2 and the validator both skip loop cues.
             loop_runs = find_loop_runs(segments)
@@ -787,6 +737,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                 db, podcast_id)
             # Snapshot for this run: a correction saved mid-run applies on the next run.
             user_corrections = detect._load_user_corrections(slug, episode_id, db)
+            detection_corrections = detect._without_auto_filed(user_corrections)
             if detection_off:
                 # 'skip' mode: stages 3-4 never run, and stage 4 would still add roll and VAD-gap
                 # cuts on the empty list. Detection stats are not recorded.
@@ -805,7 +756,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                     slug, episode_id, [], segments, audio_path,
                     episode_description, episode_duration, min_cut_confidence, podcast_name,
                     apply_heuristic_rolls=False, segment_actions=segment_actions,
-                    corrections=user_corrections, loop_runs=loop_runs,
+                    corrections=detection_corrections, loop_runs=loop_runs,
                     chapter_markers=chapter_trim_markers, hold_for_review=hold_for_review,
                     description_trim=((podcast_settings or {}).get('description_trim_pattern'),
                                       (podcast_settings or {}).get('description_trim_mode')))
@@ -945,7 +896,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                         cue_unproven_template_ids=cue_unproven_ids,
                         apply_heuristic_rolls=not llm_off,
                         segment_actions=segment_actions,
-                        corrections=user_corrections, hold_for_review=hold_for_review,
+                        corrections=detection_corrections, hold_for_review=hold_for_review,
                         transcript_spans=transcript_spans,
                         description_trim=((podcast_settings or {}).get('description_trim_pattern'),
                                           (podcast_settings or {}).get('description_trim_mode')),
@@ -976,7 +927,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
             _check_cancel(cancel_event, slug, episode_id)
 
             # Model-free runs (cue_only, SponsorBlock-only, provider none) skip the reviewer.
-            # Otherwise a no-op when enable_ad_review is off (the default).
+            # Otherwise a no-op when enable_ad_review is off.
             ads_to_remove = detect._exclude_opening_ads(ads_to_remove, opening_exclusion_seconds)
             all_ads_with_validation = detect._exclude_opening_ads(all_ads_with_validation, opening_exclusion_seconds)
 
@@ -1003,6 +954,11 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
             _check_cancel(cancel_event, slug, episode_id)
             # Standing reviewer rejects bar the render and restore, as on recut, except where the user confirmed.
             pass1_reviewer_rejects = reject_barriers(all_ads_with_validation, user_corrections[1])
+
+            # Once per episode, after every add-back and merge: holds weakly evidenced cuts that remove too much.
+            ads_to_remove = cuts._hold_high_cut_share(
+                ads_to_remove, all_ads_with_validation, episode_duration,
+                resolve_max_uncorroborated_cut_share(db), tag=f"[{slug}:{episode_id}]")
 
             # Fold keep-action markers back into the saved marker list now
             # that the validator and reviewer are done with pass 1; they were
@@ -1043,6 +999,16 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                     segments, audio_analysis_result, podcast_name=podcast_name
                 )
 
+                # precise_cut_edges: no edge lands inside a word (sentence or word boundary, then the pause).
+                ads_to_remove = cuts._snap_cut_edges_to_words(
+                    slug, episode_id, ads_to_remove, all_ads_with_validation,
+                    segments, audio_path, episode_duration,
+                    silence_spans=getattr(audio_analysis_result, 'silence_spans', None),
+                    silence_tunables=getattr(audio_analysis_result, 'silence_tunables', None),
+                    drop_db=cut_edge_pause_drop_db,
+                    precise_cut_edges=precise_cut_edges
+                )
+
             # Human-approved trim bounds are the final boundary authority.
             # Run after every automated reviewer and tail mutation so neither
             # the audio cut nor its persisted marker can drift from approval.
@@ -1064,6 +1030,13 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
             ads_to_remove = detect._clamp_short_asks(
                 ads_to_remove, segments, masters=all_ads_with_validation)
 
+            # After every sweep and approval so none can pull the block edges back; saved markers follow.
+            if not sponsorblock_only:
+                cuts._anchor_cue_blocks(
+                    slug, episode_id, podcast_id, ads_to_remove, all_ads_with_validation,
+                    audio_analysis_result,
+                    [*pass1_hard, *pass1_reviewer_rejects, *trim_ranges])
+
             ads_to_remove = keep_rules._stamp_and_carve_cuts(
                 slug, episode_id, ads_to_remove, all_ads_with_validation,
                 segment_actions, keep_ads)
@@ -1073,12 +1046,10 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                             "pass1:processing", 80)
             audio_logger.info(f"[{slug}:{episode_id}] Starting FFMPEG processing ({len(ads_to_remove)} ads to remove)")
 
-            bitrate, compression_level = common.resolve_audio_encode_settings()
-            audio_output = db.resolve_audio_output(slug, podcast=podcast_settings)
-            if (db.get_setting('audio_normalize_enabled') or 'false').lower() == 'true':
-                audio_output['mp3_stream_copy_enabled'] = False
+            output_settings, normalize_enabled = common.resolve_output_settings(
+                slug, podcast_settings)
             local_audio_processor = AudioProcessor(
-                bitrate=bitrate, compression_level=compression_level, **audio_output)
+                **output_settings, edge_crossfade_s=edge_crossfade_s)
 
             # process_episode returns the cuts ffmpeg actually applied (merged,
             # <10s-filtered, end-trimmed); verification mapping and assets must use
@@ -1149,6 +1120,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                     hold_for_review=hold_for_review,
                     pass1_reviewer_rejects=pass1_reviewer_rejects,
                     audio_analysis_result=audio_analysis_result,
+                    original_silence_spans=getattr(audio_analysis_result, 'silence_spans', None),
                 )
             # Detection-event accounting, not unique cues (issue #350): a cue
             # in a region pass 1 left in the audio is re-detected here and
@@ -1159,33 +1131,9 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
             # Stage 6b: Optional loudness normalization (second ffmpeg pass), applied
             # only to the final settled output so the cut path (filter_complex) and
             # the ad-detection analyzers see uncompressed dynamics.
-            normalize_raw = db.get_setting('audio_normalize_enabled')
-            if (normalize_raw or 'false').lower() == 'true':
-                run_stats['normalization_skipped'] = False
-                intensity = db.get_setting('audio_normalize_intensity') or 'normal'
-                with common._measure_run_stage('normalization'):
-                    normalized_path = local_audio_processor.normalize_audio(
-                        processed_path, intensity=intensity,
-                    )
-                if normalized_path:
-                    if os.path.exists(processed_path):
-                        try:
-                            os.unlink(processed_path)
-                        except OSError as e:
-                            audio_logger.warning(
-                                f"[{slug}:{episode_id}] Failed to remove pre-normalize file: {e}"
-                            )
-                    processed_path = normalized_path
-                    audio_logger.info(
-                        f"[{slug}:{episode_id}] Applied audio normalization ({intensity})"
-                    )
-                else:
-                    audio_logger.warning(
-                        f"[{slug}:{episode_id}] Normalize pass failed, keeping un-normalized output"
-                    )
-            else:
-                run_stats['normalization_skipped'] = True
-            _check_cancel(cancel_event, slug, episode_id)
+            processed_path = common.apply_loudness_leveling(
+                slug, episode_id, local_audio_processor, normalize_enabled,
+                processed_path, run_stats=run_stats, cancel_event=cancel_event)
 
             # Merge pass 2 ads into the combined UI list. v_ads_held (held and
             # category-kept originals) merge too so every uncut pass-2 marker survives
@@ -1223,6 +1171,7 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                 applied_cuts, episode_duration, segments, audio_path)
             final_path = storage.get_episode_path(slug, episode_id, version=new_version)
             shutil.move(processed_path, final_path)
+            common.record_file_size(run_stats, 'processed_size_bytes', final_path)
 
             # Stage 7: Generate assets. Uses the RENDERED cut lists (one
             # replacement beep per span), not the UI ad list: gap-merged
@@ -1238,7 +1187,8 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                                   original_duration=original_duration,
                                   run_stats=run_stats,
                                   markers=all_ads_with_validation,
-                                  download_outcome=transcribe_outcome)
+                                  download_outcome=transcribe_outcome,
+                                  prefer_publisher_chapters=publisher_assets)
             # Retain the source only after chapter assets validate.
             keep_original = db.resolve_keep_original_audio(
                 slug, podcast_settings)
@@ -1288,7 +1238,10 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                                    owns_failure=False,
                                    progress=recut_progress,
                                    podcast_row=podcast_settings,
-                                   hold_for_approval=True):
+                                   hold_for_approval=True,
+                                   precise_cut_edges=precise_cut_edges,
+                                   cut_edge_pause_drop_db=cut_edge_pause_drop_db,
+                                   edge_crossfade_s=edge_crossfade_s):
                     markers_published = True
                     _reconcile_provider_actuals()
                     _fire_post_completion_actions()
@@ -1354,9 +1307,13 @@ def process_episode(slug: str, episode_id: str, episode_url: str,
                     audio_logger.warning(
                         f"[{slug}:{episode_id}] Failed to remove the unpublished render: {e}")
 
-    except ProcessingCancelled:
+    except (ProcessingCancelled, ProcessingHardTimeout):
         if not markers_published:
             recut._restore_saved_markers(slug, episode_id, episode_data)
+        _settle_provider_reservations()
+        raise
+    except ProcessingOwnershipLost:
+        # A run that lost its slot must not write markers a newer run may own.
         _settle_provider_reservations()
         raise
     except Exception as e:

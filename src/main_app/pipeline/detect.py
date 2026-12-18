@@ -49,7 +49,7 @@ from llm_client import (
 )
 
 from utils.correction_guard import usable_confirmed_corrections
-from utils.markers import finite_number, held_review_window, parse_ad_markers
+from utils.markers import finite_number, held_review_window, parse_ad_markers, user_confirms
 from utils.errors import ServiceUnavailableError
 from utils.short_asks import is_clampable_short_ask, unflag
 from utils.time import format_duration
@@ -399,6 +399,13 @@ def _vad_gap_enabled(db) -> bool:
     return str(value).strip().lower() != 'false'
 
 
+def _vad_gap_cut_speechless_adjacent(db, slug) -> bool:
+    """Effective cut-speech-free-gaps setting for a feed (per-feed override, else global)."""
+    if db is None:
+        return False
+    return db.resolve_vad_gap_cut_speechless_adjacent(slug)
+
+
 def _clamp_short_asks(ads, segments, masters=None):
     """Snap flagged short asks to sentence edges within the edge cap, in place; others untouched.
     Sweeps rebuild cut dicts, so ``masters`` get the result too, or the render would not find them cut."""
@@ -497,6 +504,8 @@ def _apply_heuristic_rolls(slug, episode_id, all_ads, segments, podcast_name,
             label=f"{slug}:{episode_id}",
             confident_cues=confident_show_cue_spans(audio_analysis),
             kept_spans=keep_ads,
+            repair_holes=db.get_repair_holes(slug, episode_id) if db is not None else None,
+            cut_speechless_adjacent=_vad_gap_cut_speechless_adjacent(db, slug),
         )
         if vad_gap_ads:
             all_ads.extend(vad_gap_ads)
@@ -539,6 +548,12 @@ def _load_user_corrections(slug, episode_id, db, episode=None):
         audio_logger.info(f"[{slug}:{episode_id}] Loaded {len(confirmed_corrections)} confirmed corrections")
 
     return false_positive_corrections, confirmed_corrections
+
+
+def _without_auto_filed(corrections):
+    """Corrections with pass-2 auto-filed confirms dropped: a detection run takes no span or skip from them."""
+    false_positives, confirmed = corrections
+    return false_positives, user_confirms(confirmed)
 
 
 def _gate_validation_by_confidence(slug, episode_id, validation_ads, min_cut_confidence,

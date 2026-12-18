@@ -7,16 +7,20 @@ import CopyButton from '../../components/CopyButton';
 import SubscriberKeysPanel from '../../components/SubscriberKeysPanel';
 import AllSubscriberKeys from './AllSubscriberKeys';
 import DownloadHistorySettings from './DownloadHistorySettings';
+import FeedAddressSettings from './FeedAddressSettings';
 import { feedDisplayTitle } from '../../utils/feedTitle';
 import { sortFeeds } from '../../utils/feedSort';
 import { getSettings, updateSettings, regenerateFeedKey } from '../../api/settings';
 import { feedsQueryOptions, regenerateAllFeeds } from '../../api/feeds';
 import { getErrorMessage } from '../../api/client';
+import { GPODDER_QUERY_KEY, getGpodderSettings } from '../../api/gpodder';
 import { ConfirmModal } from '../../components/Modal';
 import { btnBase, btnSecondary } from '../../components/buttonStyles';
 import { selectBase, labelBase } from '../../components/fieldStyles';
 import { subHeading } from '../../components/pageStyles';
 import { DemoDisabled } from '../../components/DemoDisabled';
+
+const GPODDER_KEY_WARNING = 'gPodder sync is on. Changing the feed key changes every feed URL, and synced apps will subscribe again and lose their listening state.';
 
 function AuthenticatedFeedsSection() {
   const queryClient = useQueryClient();
@@ -55,6 +59,10 @@ function AuthenticatedFeedsSection() {
   });
 
   const [confirmRegenerate, setConfirmRegenerate] = useState(false);
+  const [confirmToggle, setConfirmToggle] = useState<boolean | null>(null);
+  const { data: gpodder, isPending: gpodderPending } = useQuery({ queryKey: GPODDER_QUERY_KEY, queryFn: getGpodderSettings, retry: false });
+  // Warn while the state is still loading; skip it when the query failed.
+  const gpodderOn = gpodderPending || gpodder?.enabled === true;
   const { data: feedsData } = useQuery(feedsQueryOptions);
   const feeds = sortFeeds(feedsData?.feeds ?? [], 'title');
   const [selectedFeed, setSelectedFeed] = useState('');
@@ -65,14 +73,16 @@ function AuthenticatedFeedsSection() {
   }
 
   return (
-    <CollapsibleSection title="Authenticated feeds" subtitle="Require a key in feed URLs">
+    <CollapsibleSection title="Authenticated feeds" subtitle="Feed address and key in feed URLs" anchorId="authenticated-feeds">
       <div className="space-y-4">
+        <FeedAddressSettings />
+        <div className="border-t border-border" />
         <div>
           <label className="flex items-center gap-3 cursor-pointer">
             <DemoDisabled>
               <ToggleSwitch
                 checked={enabled}
-                onChange={(checked) => toggleMutation.mutate(checked)}
+                onChange={(checked) => (gpodderOn ? setConfirmToggle(checked) : toggleMutation.mutate(checked))}
                 disabled={toggleMutation.isPending}
                 ariaLabel="Require key in feed URLs"
               />
@@ -82,7 +92,7 @@ function AuthenticatedFeedsSection() {
             </span>
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
-            When enabled, every feed and episode URL carries a private key, and requests without it are rejected with 401. Off by default.
+            Every feed and episode URL carries a private key. Requests without it get 401.
           </p>
           {toggleMutation.isError && (
             <p className="mt-2 text-sm text-destructive">
@@ -148,7 +158,7 @@ function AuthenticatedFeedsSection() {
             </div>
 
             <p className="text-sm text-muted-foreground">
-              After enabling or rotating the key, re-add the feeds in your podcast apps (or re-import the modified OPML export, which includes the key). Served feeds also self-update on their next authenticated fetch.
+              After enabling or rotating the key, re-add the feeds in your podcast apps or re-import the modified OPML export, which includes the key.
             </p>
           </div>
         )}
@@ -181,6 +191,19 @@ function AuthenticatedFeedsSection() {
           onConfirm={() => { setConfirmRegenerate(false); regenerateKeyMutation.mutate(); }}
         >
           <p>Every subscribed app immediately loses access until it is re-subscribed with the new key.</p>
+          {gpodderOn && <p className="mt-2">{GPODDER_KEY_WARNING}</p>}
+        </ConfirmModal>
+      )}
+      {confirmToggle !== null && (
+        <ConfirmModal
+          title={confirmToggle ? 'Require a key in feed URLs?' : 'Stop requiring a key in feed URLs?'}
+          confirmLabel={confirmToggle ? 'Require key' : 'Stop requiring key'}
+          busyLabel="Saving..."
+          pending={toggleMutation.isPending}
+          onCancel={() => setConfirmToggle(null)}
+          onConfirm={() => { toggleMutation.mutate(confirmToggle); setConfirmToggle(null); }}
+        >
+          <p>{GPODDER_KEY_WARNING}</p>
         </ConfirmModal>
       )}
     </CollapsibleSection>

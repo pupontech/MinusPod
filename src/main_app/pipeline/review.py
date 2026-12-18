@@ -3,14 +3,16 @@
 import logging
 from dataclasses import replace
 from ad_reviewer import (
-    AdReviewer, abstain_hold_reason, is_contradiction_hold, mark_reviewer_hold,
-    split_resurrection_pool, stamp_reviewer_fields,
+    AdReviewer, abstain_hold_reason, clear_open_edge_hold, is_contradiction_hold, mark_reviewer_hold,
+    overruled_trim_holds, settle_open_edge, split_open_edge_pool, split_resurrection_pool,
+    stamp_reviewer_fields,
 )
 
 import run_context
 from audio_processor import get_replacement_duration
+from database.settings import registry_default
 from llm_route import review_route_is_systemone
-from utils.markers import (EDGE_TOLERANCE, UNPROTECTED_MEMBER_STAGES, carve_fragment,
+from utils.markers import (EDGE_TOLERANCE, PATTERN_OPEN_EDGE, UNPROTECTED_MEMBER_STAGES, carve_fragment,
                            clip_merge_spans, hard_member_spans, held_window_blockers,
                            invalidate_tail_provenance, merge_runs, set_reviewer_locks,
                            spans_match, subtract_spans, usable_reviewer_proposal)
@@ -20,8 +22,9 @@ from utils.time import (
 )
 
 from config import (
-    MIN_AD_DURATION, MIN_CUT_CONFIDENCE, MERGE_GAP_SECONDS, HOLD_REASON_REVIEWER_CONTRADICTION,
-    HOLD_REASON_REVIEWER_BOUNDARY_CONFLICT, HOLD_REASON_TRANSCRIPT_DIFFERENTIAL,
+    MIN_AD_DURATION, MIN_CUT_CONFIDENCE, MERGE_GAP_SECONDS, HOLD_REASON_ESTIMATED_PATTERN,
+    HOLD_REASON_REVIEWER_CONTRADICTION,
+    HOLD_REASON_REVIEWER_BOUNDARY_CONFLICT, HOLD_REASON_TRANSCRIPT_DIFFERENTIAL, OVERRULED_TRIM_KEY,
     resolve_feed_cue_settings, resolve_max_boundary_shift,
 )
 
@@ -139,6 +142,12 @@ def _stopped_at_cuts(v, cuts, neighbours, cap, duration):
     return usable_reviewer_proposal(
         proposal, v.original_start, v.original_end, cap,
         held_window_blockers(neighbours, None, True), duration)
+
+
+def _outside_cuts(spans, cuts):
+    """The parts of spans no cut covers, without slivers of EDGE_TOLERANCE or less."""
+    return tuple(span for span in subtract_spans(spans, [(c['start'], c['end']) for c in cuts])
+                 if span[1] - span[0] > EDGE_TOLERANCE)
 
 
 def _apply_pass2_reviewer(ctx, v_ads_to_cut, v_ads_for_ui, v_ads_held,
@@ -316,7 +325,9 @@ def _apply_pass2_reviewer(ctx, v_ads_to_cut, v_ads_for_ui, v_ads_held,
             beep = get_replacement_duration()
             proc_ad['start'] = adjust_timestamp(adjusted_start, cuts, beep)
             proc_ad['end'] = adjust_timestamp(adjusted_end, cuts, beep)
-            _apply_reviewer_verdict_to_ad(ui_ad, v)
+            # Held parts stay clear of cuts pass 1 already made.
+            v = replace(v, overruled_spans=_outside_cuts(v.overruled_spans, cuts))
+            v_ads_held.extend(_apply_reviewer_verdict_to_ad(ui_ad, v))
             stamp_reviewer_fields(proc_ad, v)
             invalidate_tail_provenance(proc_ad, proc_ad['end'])
             continue
@@ -639,11 +650,13 @@ def _hold_adjustments_crossing_final_holds(processed_ads, original_ads, held_ads
 
 
 def _ad_review_enabled(db) -> bool:
-    """Read the opt-in flag for the LLM ad reviewer."""
+    """Read the LLM ad reviewer flag; a missing row means the registry default."""
     try:
         value = db.get_setting('enable_ad_review')
     except Exception:
         return False
+    if value is None:
+        value = registry_default('enable_ad_review')
     return str(value or '').strip().lower() == 'true'
 
 
@@ -661,23 +674,30 @@ def _reviewer_will_run(db, pass_num, slug=None, episode_id=None) -> bool:
     if ctx is None or not ctx.reviewer_skip_logged:
         if ctx is not None:
             ctx.reviewer_skip_logged = True
-        audio_logger.warning(
-            f"[{slug}:{episode_id}] Reviewer skipped: the review provider is System One, "
-            "which cannot review. Choose an LLM provider under Settings > Ad reviewer.")
+        audio_logger.info(
+            f"[{slug}:{episode_id}] Reviewer skipped: System One cannot review. "
+            "Pick a different review provider under Settings > AI models to use it.")
     return False
 
 
 def _apply_reviewer_verdict_to_ad(ad, v):
-    """Merge a single reviewer verdict into the master ad dict, in place."""
+    """Merge a single reviewer verdict into the master ad dict, in place.
+
+    Returns the extra holds for audio the clamp rules put back past a trim; built before the bounds move."""
+    extra_holds = overruled_trim_holds(ad, v)
     if v.inconclusive_hold:
-        mark_reviewer_hold(ad, v, abstain_hold_reason(v))
-        return
+        # A one-edge match keeps its own reason: the reviewer said nothing about the open edge.
+        mark_reviewer_hold(ad, v, HOLD_REASON_ESTIMATED_PATTERN if ad.get(PATTERN_OPEN_EDGE)
+                           else abstain_hold_reason(v))
+        return []
     if v.boundary_conflict:
         mark_reviewer_hold(ad, v, HOLD_REASON_REVIEWER_BOUNDARY_CONFLICT)
         ad['reviewer_boundary_conflict'] = True
         ad['reviewer_proposed_start'] = v.adjusted_start
         ad['reviewer_proposed_end'] = v.adjusted_end
-        return
+        if v.overruled_trim:
+            ad[OVERRULED_TRIM_KEY] = True
+        return []
     stamp_reviewer_fields(ad, v)
     if is_contradiction_hold(v.verdict, v.reasoning, v.structured_is_ad):
         # Contradiction guard (spec 1.4): hold for a human, never auto-reject.
@@ -695,7 +715,7 @@ def _apply_reviewer_verdict_to_ad(ad, v):
                 and v.adjusted_end is not None):
             ad['reviewer_proposed_start'] = v.adjusted_start
             ad['reviewer_proposed_end'] = v.adjusted_end
-        return
+        return []
     if v.verdict == 'adjust':
         ad['reviewer_moved'] = True
         ad['reviewer_original_start'] = v.original_start
@@ -715,9 +735,13 @@ def _apply_reviewer_verdict_to_ad(ad, v):
             ad['hold_reason'] = v.reject_hold_reason
             if v.reject_saw_no_text:
                 ad['reviewer_saw_no_text'] = True
+        elif ad.get(PATTERN_OPEN_EDGE):
+            # Nothing outranks the reject: drop the validator's hold with it.
+            clear_open_edge_hold(ad)
     elif v.verdict == 'resurrect':
         ad['was_cut'] = True
         ad['source'] = 'reviewer'
+    return extra_holds
 
 
 def _closest_unclaimed_marker(markers, start, end, claimed):
@@ -764,14 +788,30 @@ def _merge_reviewer_result(result, all_ads_with_validation):
 
     # Applied only once every claim is settled: an adjust verdict moves a
     # marker's bounds, and the tolerance pass reads those bounds live.
-    for v, ad in pairs:
-        _apply_reviewer_verdict_to_ad(ad, v)
+    overruled_holds = [hold for v, ad in pairs for hold in _apply_reviewer_verdict_to_ad(ad, v)]
+    all_ads_with_validation.extend(overruled_holds)
 
     for ad in result.resurrected:
         key = (ad.get('start'), ad.get('end'))
         if key not in master_by_key:
             all_ads_with_validation.append(ad)
             master_by_key[key] = ad
+
+
+def _settle_open_edge_cuts(reviewed, candidates):
+    """Release each reviewed one-edge marker whose span reached the minimum ad length; the rest stay held.
+
+    Runs after the verdicts moved the master markers, and returns the released masters as cuts.
+    """
+    cuts, claimed = [], set()
+    for ad in reviewed:
+        master = _closest_unclaimed_marker(candidates, ad['start'], ad['end'], claimed)
+        if master is None:
+            continue
+        claimed.add(id(master))
+        if settle_open_edge(master):
+            cuts.append(master)
+    return cuts
 
 
 def _pass1_user_rejects(fp_corrections, trim_ranges):
@@ -803,11 +843,14 @@ def _run_ad_reviewer(slug, episode_id, podcast_id, ads_to_remove,
 
     if cue_gate_enabled:
         eligible = []
+        # Held for good: settling would cut it, and the cue gate rule runs after the hold.
+        open_edge = []
     else:
         eligible = split_resurrection_pool(
             all_ads_with_validation, ads_to_remove, min_cut_confidence
         )
-    if not ads_to_remove and not eligible:
+        open_edge = split_open_edge_pool(all_ads_with_validation)
+    if not ads_to_remove and not eligible and not open_edge:
         return ads_to_remove, all_ads_with_validation
 
     common._publish_status('update_job_stage', slug, episode_id,
@@ -816,6 +859,7 @@ def _run_ad_reviewer(slug, episode_id, podcast_id, ads_to_remove,
     audio_logger.info(
         f"[{slug}:{episode_id}] Reviewer pass {pass_num}: "
         f"{len(ads_to_remove)} accepted + {len(eligible)} resurrection-eligible"
+        f" + {len(open_edge)} open-edge"
     )
 
     reviewer = _build_reviewer(db, ad_detector)
@@ -831,6 +875,7 @@ def _run_ad_reviewer(slug, episode_id, podcast_id, ads_to_remove,
     )
     result = reviewer.review(
         accepted_ads=ads_to_remove,
+        open_edge_ads=open_edge,
         resurrection_eligible=eligible,
         segments=segments,
         episode_meta=episode_meta,
@@ -845,6 +890,7 @@ def _run_ad_reviewer(slug, episode_id, podcast_id, ads_to_remove,
     # resurrected ads that weren't there before. Index by (start, end) so the
     # verdict loop is O(V), not O(V*N).
     _merge_reviewer_result(result, all_ads_with_validation)
+    new_ads_to_remove += _settle_open_edge_cuts(result.open_edge_reviewed, open_edge)
 
     _log_reviewer_verdicts(slug, episode_id, pass_num, result.verdicts)
 

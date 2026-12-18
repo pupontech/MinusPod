@@ -10,8 +10,9 @@ import {
 import {
   getDashboardStats, getStatsByDay, getStatsByPodcast, getReviewerStats, getAddressingStats, getCleanupStats,
   getModelUsageStats, getEpisodeCostStats, getEpisodeCostRuns, getLedgerFilterOptions,
-  getSpendAttempts, getSystemOneStats, getLlmStats, getAudioMatchingStats, getAdSieveStats, ModelUsageQueryParams, EpisodeCostQueryParams,
+  getSpendAttempts, getSystemOneStats, getLlmStats, getAudioMatchingStats, getAdSieveStats, getSponsorBlockStats, ModelUsageQueryParams, EpisodeCostQueryParams,
 } from '../api/stats';
+import DownloadsSection from './stats/DownloadsSection';
 import ProcessingRunsTable from '../components/ProcessingRunsTable';
 import { getCueAggregateStats } from '../api/cueDetections';
 import { feedsQueryOptions } from '../api/feeds';
@@ -20,6 +21,7 @@ import { cacheHit, formatCost, formatDateTime, formatElapsed, formatTokenCount }
 import { resolveWeekStart, rotateWeek, useDisplayPrefs } from '../utils/displayPrefs';
 import { Skeleton, SkeletonStatCards, SkeletonChart, SkeletonRows } from '../components/Skeleton';
 import { useThemeColors } from '../hooks/useThemeColors';
+import { useChartTooltipStyle } from '../hooks/useChartTooltipStyle';
 import { Pagination } from '../components/Pagination';
 import { SortHeader, useSortState } from '../components/SortHeader';
 import DisclosureButton from '../components/DisclosureButton';
@@ -32,6 +34,7 @@ import { ArrowDown, ArrowUp } from 'lucide-react';
 import { tabStrip, tabItem } from '../components/PageTabs';
 import StatTile from '../components/StatTile';
 import { AdSieveStatsPanel } from '../components/AdSieveStatsPanel';
+import { SponsorBlockStatsPanel } from '../components/SponsorBlockStatsPanel';
 import { btnBase, btnSecondary } from '../components/buttonStyles';
 import { badgeBase, tint } from '../components/badgeStyles';
 import { getErrorMessage } from '../api/client';
@@ -629,20 +632,7 @@ export default function StatsPage() {
   const podcastLabelMax = narrow ? 13 : 15;
   const [podcastFilter, setPodcastFilter] = useState('');
 
-  // itemStyle matters: without it the value line keeps recharts' dark default
-  // and is unreadable on the dark card. cursor replaces the default light grey
-  // rect, which read as a second bar rather than a hover highlight (#592).
-  const tooltipStyle = useMemo(() => ({
-    contentStyle: {
-      backgroundColor: theme.card,
-      border: `1px solid ${theme.border}`,
-      borderRadius: 8,
-      color: theme.foreground,
-    },
-    labelStyle: { color: theme.foreground },
-    itemStyle: { color: theme.foreground },
-    cursor: { fill: theme.border, opacity: 0.3 },
-  }), [theme.card, theme.border, theme.foreground]);
+  const tooltipStyle = useChartTooltipStyle();
 
   const { data: feeds } = useQuery({ ...feedsQueryOptions, select: (r) => r.feeds });
 
@@ -803,6 +793,10 @@ export default function StatsPage() {
     error: adsieveError, refetch: refetchAdsieve,
   } = useQuery({ queryKey: ['stats-adsieve'], queryFn: getAdSieveStats });
   const {
+    data: sbStats, isLoading: sbLoading,
+    error: sbError, refetch: refetchSb,
+  } = useQuery({ queryKey: ['stats-sponsorblock'], queryFn: getSponsorBlockStats });
+  const {
     data: systemOneStats, isLoading: systemOneLoading,
     error: systemOneError, refetch: refetchSystemOne,
   } = useQuery({
@@ -903,7 +897,9 @@ export default function StatsPage() {
     { id: 'stats-systemone', label: 'System One', show: true },
     { id: 'stats-cleanup', label: 'Cleanup', show: true },
     { id: 'stats-audio-matching', label: 'Audio matching', show: true },
+    { id: 'stats-downloads', label: 'Downloads', show: true },
     { id: 'stats-adsieve', label: 'AdSieve', show: true },
+    { id: 'stats-sponsorblock', label: 'SponsorBlock', show: true },
     { id: 'stats-podcasts', label: 'Podcasts', show: sortedPodcasts.length > 0 },
   ].filter((entry) => entry.show);
 
@@ -1092,7 +1088,7 @@ export default function StatsPage() {
         <div id="stats-addressing" className={`scroll-mt-28 bg-card rounded-lg border border-border ${sectionPad} mb-6`}>
           <h2 className={`${cardTitle} mb-1`}>Addressing modes</h2>
           <p className="text-sm text-muted-foreground mb-4">
-            Contract compliance and ad yield per addressing mode. Random-mode runs count toward whichever mode was drawn. Yield is recorded from 2.92.0 on, so its sample can lag the compliance sample.
+            Contract compliance and ad yield per addressing mode. Random-mode runs count toward the mode drawn. Yield can have fewer samples than compliance.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {(['timestamps', 'segment_ids'] as const).map((mode) => {
@@ -1194,8 +1190,8 @@ export default function StatsPage() {
       <div id="stats-spend" className={`scroll-mt-28 bg-card rounded-lg border border-border ${sectionPad} mb-6`}>
         <h2 className={`${cardTitle} mb-1`}>Spend</h2>
         <p className="text-sm text-muted-foreground mb-4">
-          Spend by provider, model, and episode across LLM and System One calls, including failed or cancelled runs that incurred cost.
-          The filters below apply to spend, LLM calls, System One calls, and pattern cleanup activity. Dates select whole days in your browser's time zone.
+          Spend by provider, model and episode, including failed or cancelled runs.
+          Filters apply to spend, calls, pattern cleanup and downloads. Dates are whole days in your time zone.
         </p>
 
         <div className={`${filterGrid} lg:grid-cols-5 mb-3`}>
@@ -1546,14 +1542,26 @@ export default function StatsPage() {
         )}
       </div>
 
+      <DownloadsSection from={ledgerFrom} to={ledgerTo} podcastSlug={ledgerPodcast} />
+
       <div id="stats-adsieve" className={`scroll-mt-28 bg-card rounded-lg border border-border ${sectionPad} mb-6`}>
         <h2 className={`${cardTitle} mb-1`}>AdSieve (Beta)</h2>
         <p className="text-sm text-muted-foreground mb-4">
           What AdSieve patterns did on this instance. These numbers ignore the filters above.
         </p>
         <StatTilesState what="AdSieve stats" loading={adsieveLoading} error={adsieveError}
-          onRetry={() => { void refetchAdsieve(); }} tiles={3} grid="grid grid-cols-2 sm:grid-cols-3 gap-3" />
+          onRetry={() => { void refetchAdsieve(); }} tiles={3} grid="grid grid-cols-2 lg:grid-cols-3 gap-3 [&>*:last-child]:max-lg:col-span-2" />
         {adsieveStats && !adsieveError && <AdSieveStatsPanel stats={adsieveStats} />}
+      </div>
+
+      <div id="stats-sponsorblock" className={`scroll-mt-28 bg-card rounded-lg border border-border ${sectionPad} mb-6`}>
+        <h2 className={`${cardTitle} mb-1`}>SponsorBlock</h2>
+        <p className="text-sm text-muted-foreground mb-4">
+          What SponsorBlock marks did on this instance. These numbers ignore the filters above.
+        </p>
+        <StatTilesState what="SponsorBlock stats" loading={sbLoading} error={sbError}
+          onRetry={() => { void refetchSb(); }} tiles={3} grid="grid grid-cols-2 lg:grid-cols-3 gap-3 [&>*:last-child]:max-lg:col-span-2" />
+        {sbStats && !sbError && <SponsorBlockStatsPanel stats={sbStats} />}
       </div>
 
       {/* Podcast Stats Table */}

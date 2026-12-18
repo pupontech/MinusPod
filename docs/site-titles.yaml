@@ -13,6 +13,9 @@ docs:
   docker-desktop:
     title: "Run MinusPod on Windows or macOS with Docker Desktop"
     description: "Step-by-step setup with the CPU image on a Windows or Mac computer, plus phone access, updates and an optional NVIDIA GPU."
+  apple-silicon:
+    title: "Run MinusPod on an Apple Silicon Mac with Parakeet"
+    description: "An untested guide to the CPU image on a Mac, with a Parakeet server running natively on the Mac for faster transcription."
   environment-variables:
     title: "MinusPod environment variables reference"
     description: "Every MinusPod environment variable, grouped into standard, security, advanced and optional settings."
@@ -43,7 +46,7 @@ docs:
     description: "All configuration is in the web UI or REST API: per-stage LLM tuning, provider keys, the ad reviewer, feed refresh and scheduled backups."
   security-and-storage:
     title: "MinusPod security, remote access and backups"
-    description: "Remote access through an optional Cloudflare tunnel, login lockout, backups, storage and custom ad markers."
+    description: "Local access by podcast app, remote access through an optional Cloudflare tunnel, login lockout, backups, storage and custom ad markers."
   audio-cues:
     title: "Audio cue detection: catching ad-break chimes"
     description: "Some shows play a chime or stinger around an ad break. Set up per-feed cue templates, run the find-audio-cues scan and tune the settings."
@@ -92,6 +95,15 @@ docs:
   container-security:
     title: "Container security updates in the MinusPod images"
     description: "The pinned security patches for media libraries and base packages in the GPU and CPU images."
+  feature-index:
+    title: "MinusPod feature index"
+    description: "Every MinusPod feature in one table, grouped by area, each linked to the page that documents it."
+  troubleshooting:
+    title: "Troubleshooting MinusPod by symptom"
+    description: "What to check when an ad was missed, show content was cut, an episode is held or stuck, processing is slow or a podcast app shows old notes."
+  limitations:
+    title: "What MinusPod does not do: limitations"
+    description: "Where ad detection can be wrong, what YouTube and local feeds cannot do, platform and access limits, and which features are Beta or experimental."
   glossary:
     title: "MinusPod glossary"
     description: "The terms the MinusPod app uses, in plain words, each linked to the docs that cover it."
@@ -104,6 +116,9 @@ videos:
   getting-started:
     title: "How to add a podcast and play it without ads"
     description: "Search for a podcast in MinusPod, add it and copy the feed URL into your podcast app. The episode downloads and plays with the ads cut."
+  setup:
+    title: "First-time setup of MinusPod in the browser"
+    description: "Set a password, confirm the feed address, save the encryption key and choose how to use AdSieve on a fresh MinusPod install."
   how-it-works:
     title: "How MinusPod removes ads from an episode"
     description: "Follow one episode through the eleven pipeline stages, from download and transcription to ad detection, cutting and the published feed."
@@ -131,3 +146,6 @@ videos:
   youtube:
     title: "YouTube playlists and channels as an ad-free podcast feed"
     description: "Add a YouTube playlist or channel by name and follow it in any podcast app. SponsorBlock marks are cut first, and you can rate or submit segments."
+  adsieve:
+    title: "How MinusPod shares ad patterns through AdSieve"
+    description: "Choose what your instance does with AdSieve, then receive, vote on, protect and share ad patterns. Nothing is sent until you choose."

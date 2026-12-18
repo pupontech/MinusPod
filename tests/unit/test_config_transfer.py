@@ -342,9 +342,7 @@ def test_nullable_models_remain_inherited_during_provider_restore(temp_db, monke
 ])
 @pytest.mark.parametrize('new_value', ['replacement-key', None])
 def test_restored_primary_credential_clears_only_its_hold(
-        temp_db, monkeypatch, secret_key, provider, new_value):
-    monkeypatch.setenv('MINUSPOD_MASTER_PASSPHRASE', 'test-passphrase')
-    monkeypatch.setattr(secrets_crypto, '_dek_cache', None)
+        temp_db, monkeypatch, master_passphrase, secret_key, provider, new_value):
     set_or_clear_secret(temp_db, secret_key, 'previous-key')
     retry_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     record_hold_until(temp_db, provider, retry_at)
@@ -620,13 +618,10 @@ def test_title_include_patterns_survives_export_import_round_trip(temp_db, monke
     'failover_llm_api_key', 'failover_whisper_api_key', 'podcast_index_api_key',
 ])
 def test_explicit_null_clears_managed_secret_but_missing_preserves_it(
-        temp_db, monkeypatch, secret_key):
-    import secrets_crypto
+        temp_db, monkeypatch, master_passphrase, secret_key):
     from utils.secret_writes import set_or_clear_secret
 
     db = temp_db
-    monkeypatch.setenv('MINUSPOD_MASTER_PASSPHRASE', 'test-passphrase')
-    monkeypatch.setattr(secrets_crypto, '_dek_cache', None)
     set_or_clear_secret(db, secret_key, 'configured-key')
     configured = db.get_setting(secret_key)
 
@@ -752,7 +747,7 @@ def test_post_commit_reports_failed_refresh_outcome(temp_db, monkeypatch):
         lambda *_args, **_kwargs: main_feeds.RefreshOutcome(False, 'fetch_failed'))
 
     warnings = config_transfer._after_feed_commit(
-        temp_db, ['example-feed'], [], {'example-feed'})
+        temp_db, ['example-feed'], [], {'example-feed'}, {})
 
     assert warnings == ['One or more served feeds could not be refreshed after commit.']
 
@@ -1171,3 +1166,272 @@ def test_reasoning_fallback_level_round_trips_and_rejects_bad_values(temp_db, le
     with pytest.raises(ConfigTransferError):
         config_transfer.build_preview(
             temp_db, _document({'reasoning_fallback_level': 'high'}), 'global')
+
+
+def test_import_writes_gpodder_enabled_false_and_warns(temp_db, monkeypatch):
+    temp_db.set_setting('gpodder_enabled', 'true', is_default=False)
+    temp_db.set_setting('gpodder_username', 'alice', is_default=False)
+    document = config_transfer.export_config(temp_db, '2.98.2')
+    assert document['settings']['gpodder_enabled'] in (True, 'true')
+    temp_db.set_setting('gpodder_enabled', 'false', is_default=False)
+    temp_db.set_setting('gpodder_username', '', is_default=False)
+    preview = config_transfer.build_preview(temp_db, document, 'global')
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+
+    result = config_transfer.apply_config(temp_db, document, 'global', None, preview['previewToken'])
+
+    assert temp_db.get_setting('gpodder_enabled') == 'false'
+    assert temp_db.get_setting('gpodder_username') == 'alice'
+    assert any('gPodder sync was imported turned off' in w for w in result['warnings'])
+
+
+@pytest.fixture
+def master_passphrase(monkeypatch):
+    monkeypatch.setenv('MINUSPOD_MASTER_PASSPHRASE', 'test-passphrase')
+    monkeypatch.setattr(secrets_crypto, '_dek_cache', None)
+
+
+@pytest.fixture
+def gpodder_account(temp_db, monkeypatch, master_passphrase):
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+    temp_db.set_setting('gpodder_server_url', 'https://sync.example.com', is_default=False)
+    temp_db.set_setting('gpodder_username', 'alice', is_default=False)
+    temp_db.set_setting('gpodder_enabled', 'true', is_default=False)
+    set_or_clear_secret(temp_db, 'gpodder_password', 'old-pw')
+    return temp_db
+
+
+def _import(db, settings):
+    document = _document(settings)
+    preview = config_transfer.build_preview(db, document, 'global')
+    return config_transfer.apply_config(db, document, 'global', None, preview['previewToken'])
+
+
+@pytest.mark.parametrize('field, new_value, stored', [
+    ('gpodder_server_url', 'https://other.example.org/', 'https://other.example.org'),
+    ('gpodder_username', 'bob', 'bob'),
+])
+def test_gpodder_import_other_account_without_password_clears_password(gpodder_account, field, new_value, stored):
+    gpodder_account.set_setting('gpodder_next_attempt_at', '2999-01-01T00:00:00+00:00', is_default=False)
+    result = _import(gpodder_account, {field: new_value})
+    assert gpodder_account.get_setting(field) == stored
+    assert gpodder_account.get_secret('gpodder_password') is None
+    assert gpodder_account.get_setting('gpodder_enabled') == 'false'
+    assert gpodder_account.get_setting('gpodder_next_attempt_at') is None
+    assert int(gpodder_account.get_setting('gpodder_change_seq')) >= 1
+    assert config_transfer.GPODDER_PASSWORD_REMOVED in result['warnings']
+
+
+def test_gpodder_import_other_host_with_password_imports_both(gpodder_account):
+    result = _import(gpodder_account, {
+        'gpodder_server_url': 'https://other.example.org', 'gpodder_password': 'new-pw',
+        'gpodder_enabled': 'true'})
+    assert gpodder_account.get_setting('gpodder_server_url') == 'https://other.example.org'
+    assert gpodder_account.get_secret('gpodder_password') == 'new-pw'
+    assert gpodder_account.get_setting('gpodder_enabled') == 'false'
+    assert config_transfer.GPODDER_PASSWORD_REMOVED not in result['warnings']
+
+
+def test_gpodder_import_same_url_other_spelling_keeps_password(gpodder_account):
+    result = _import(gpodder_account, {'gpodder_server_url': 'HTTPS://Sync.Example.com/'})
+    assert gpodder_account.get_setting('gpodder_server_url') == 'https://sync.example.com'
+    assert gpodder_account.get_secret('gpodder_password') == 'old-pw'
+    assert config_transfer.GPODDER_PASSWORD_REMOVED not in result['warnings']
+
+
+def test_gpodder_import_unrelated_setting_leaves_account_and_enabled_state(gpodder_account):
+    _import(gpodder_account, {'gpodder_sync_local': 'true'})
+    assert gpodder_account.get_secret('gpodder_password') == 'old-pw'
+    assert gpodder_account.get_setting('gpodder_enabled') == 'true'
+
+
+@pytest.mark.parametrize('settings', [
+    {'gpodder_server_url': 'ftp://sync.example.com'},
+    {'gpodder_server_url': 'http://public.example.com'},
+    {'gpodder_server_url': 'https://u:p@sync.example.com'},
+    {'gpodder_server_url': 5},
+    {'gpodder_username': 'a:b'},
+    {'gpodder_username': 'x' * 257},
+    {'gpodder_device_id': 'bad id'},
+    {'gpodder_target_devices': json.dumps([f'd{i}' for i in range(21)])},
+    {'gpodder_settle_seconds': '601'},
+    {'gpodder_full_check_hours': '-1'},
+])
+def test_gpodder_import_invalid_value_rejects_document(gpodder_account, settings):
+    with pytest.raises(ConfigTransferError):
+        config_transfer.build_preview(gpodder_account, _document(settings), 'global')
+    assert gpodder_account.get_secret('gpodder_password') == 'old-pw'
+    assert gpodder_account.get_setting('gpodder_enabled') == 'true'
+
+
+def test_gpodder_import_target_devices_drop_duplicates_and_own_device(gpodder_account):
+    _import(gpodder_account, {
+        'gpodder_device_id': 'laptop', 'gpodder_target_devices': json.dumps(['phone', 'laptop', 'phone'])})
+    assert json.loads(gpodder_account.get_setting('gpodder_target_devices')) == ['phone']
+
+
+@pytest.mark.parametrize('key', [
+    'gpodder_change_seq', 'gpodder_changed_at', 'gpodder_synced_seq', 'gpodder_identity',
+    'gpodder_last_success_at', 'gpodder_last_error', 'gpodder_attempts',
+    'gpodder_next_attempt_at', 'gpodder_device_registered', 'gpodder_last_check_at'])
+def test_gpodder_import_refuses_run_state_keys(gpodder_account, key):
+    document = _document({key: '5'})
+    with pytest.raises(ConfigTransferError):
+        config_transfer.build_preview(gpodder_account, document, 'global')
+    with pytest.raises(ConfigTransferError):
+        config_transfer.apply_config(gpodder_account, document, 'global', None, 'x')
+    assert gpodder_account.get_setting(key) != '5'
+
+
+def test_processing_summary_setting_and_feed_override_survive_round_trip(temp_db, monkeypatch, no_served_rebuild):
+    db = temp_db
+    db.set_setting('processing_summary_in_notes', 'true', is_default=False)
+    db.create_podcast('summary-feed', 'https://example.com/feed.xml', 'Show')
+    db.update_podcast('summary-feed', processing_summary_in_notes='on')
+    exported = config_transfer.export_config(db, '2.98.2')
+    feed = next(f for f in exported['feeds'] if f['slug'] == 'summary-feed')
+    assert feed['settings']['processing_summary_in_notes'] == 'on'
+    db.set_setting('processing_summary_in_notes', 'false', is_default=False)
+    db.update_podcast('summary-feed', processing_summary_in_notes='off')
+    preview = config_transfer.build_preview(db, exported, 'everything')
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+
+    config_transfer.apply_config(
+        db, exported, 'everything', None, preview['previewToken'])
+
+    # The changed global toggle rebuilds every served feed.
+    no_served_rebuild.rebuild_all_served_feeds.assert_called_once_with()
+    assert db.get_podcast_by_slug('summary-feed')['processing_summary_in_notes'] == 'on'
+    assert db.get_setting_bool('processing_summary_in_notes', False) is True
+
+
+def test_publisher_assets_setting_and_feed_override_survive_round_trip(temp_db, monkeypatch, no_served_rebuild):
+    db = temp_db
+    db.set_setting('use_publisher_assets', 'true', is_default=False)
+    db.create_podcast('assets-feed', 'https://example.com/feed.xml', 'Show')
+    db.update_podcast('assets-feed', use_publisher_assets='on')
+    exported = config_transfer.export_config(db, '2.98.2')
+    feed = next(f for f in exported['feeds'] if f['slug'] == 'assets-feed')
+    assert feed['settings']['use_publisher_assets'] == 'on'
+    db.set_setting('use_publisher_assets', 'false', is_default=False)
+    db.update_podcast('assets-feed', use_publisher_assets='off')
+    preview = config_transfer.build_preview(db, exported, 'everything')
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+
+    config_transfer.apply_config(
+        db, exported, 'everything', None, preview['previewToken'])
+
+    no_served_rebuild.rebuild_all_served_feeds.assert_not_called()
+    assert db.get_podcast_by_slug('assets-feed')['use_publisher_assets'] == 'on'
+    assert db.get_setting_bool('use_publisher_assets', False) is True
+
+
+def test_preview_rejects_unknown_publisher_assets_override(temp_db):
+    document = _document(feeds=[_feed(use_publisher_assets='maybe')])
+    with pytest.raises(ConfigTransferError):
+        config_transfer.build_preview(temp_db, document, 'everything')
+
+
+def test_preview_rejects_unknown_processing_summary_override(temp_db):
+    document = _document(feeds=[_feed(processing_summary_in_notes='maybe')])
+    with pytest.raises(ConfigTransferError):
+        config_transfer.build_preview(temp_db, document, 'everything')
+
+
+@pytest.mark.parametrize('flag,expect_refresh', [(True, True), (False, False)])
+def test_import_flipping_passthrough_refreshes_the_served_feed(temp_db, monkeypatch, flag, expect_refresh):
+    db = temp_db
+    db.create_podcast('selected-feed', 'https://example.com/selected.xml', 'Before')
+    document = _document(None, [
+        _feed('selected-feed', 'https://example.com/selected.xml', passthrough_enabled=flag)])
+    preview = config_transfer.build_preview(db, document, 'feeds', ['selected-feed'])
+    refreshed, recents = [], []
+    monkeypatch.setattr(main_feeds, 'invalidate_feed_cache', lambda: None)
+    monkeypatch.setattr(main_feeds, 'refresh_rss_feed',
+                        lambda slug, *_a, **_k: refreshed.append(slug) or main_feeds.RefreshOutcome(True, 'ok'))
+    monkeypatch.setattr(main_feeds.recents_feed, 'rebuild_recents_feed', lambda *_a: recents.append(1))
+
+    config_transfer.apply_config(db, document, 'feeds', ['selected-feed'], preview['previewToken'])
+
+    assert refreshed == (['selected-feed'] if expect_refresh else [])
+    assert recents == ([1] if expect_refresh else [])
+
+
+@pytest.fixture
+def abs_account(temp_db, monkeypatch, master_passphrase):
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+    temp_db.set_setting('abs_server_url', 'https://abs.example.com', is_default=False)
+    temp_db.set_setting('abs_library_id', 'lib_old', is_default=False)
+    temp_db.set_setting('abs_enabled', 'true', is_default=False)
+    set_or_clear_secret(temp_db, 'abs_api_key', 'old-token')
+    return temp_db
+
+
+def test_audiobookshelf_import_forces_sync_off_with_a_warning_and_keeps_ids(abs_account):
+    result = _import(abs_account, {'abs_enabled': 'true', 'abs_library_id': 'lib_new', 'abs_folder_id': 'fol_new',
+                                   'abs_api_key': 'new-token'})
+    assert abs_account.get_setting('abs_enabled') == 'false'
+    assert abs_account.get_setting('abs_library_id') == 'lib_new' and abs_account.get_setting('abs_folder_id') == 'fol_new'
+    assert abs_account.get_secret('abs_api_key') == 'new-token'
+    assert any('Audiobookshelf sync was imported turned off' in w for w in result['warnings'])
+
+
+def test_audiobookshelf_import_other_server_without_key_clears_the_key(abs_account):
+    abs_account.set_setting('abs_last_error', 'token_refused', is_default=False)
+    result = _import(abs_account, {'abs_server_url': 'https://other.example.org/'})
+    assert abs_account.get_setting('abs_server_url') == 'https://other.example.org'
+    assert abs_account.get_secret('abs_api_key') is None
+    assert abs_account.get_setting('abs_enabled') == 'false' and abs_account.get_setting('abs_last_error') is None
+    assert config_transfer.ABS_KEY_REMOVED in result['warnings']
+
+
+def test_audiobookshelf_import_same_server_other_spelling_keeps_the_key(abs_account):
+    result = _import(abs_account, {'abs_server_url': 'HTTPS://Abs.Example.com/'})
+    assert abs_account.get_secret('abs_api_key') == 'old-token'
+    assert config_transfer.ABS_KEY_REMOVED not in result['warnings']
+
+
+def test_audiobookshelf_import_never_takes_run_state(abs_account):
+    document = _document({'abs_enabled_at': '2020-01-01T00:00:00Z', 'abs_last_error': 'x'})
+    with pytest.raises(config_transfer.ConfigTransferError):
+        config_transfer.build_preview(abs_account, document, 'global')
+
+
+def test_audiobookshelf_import_rejects_a_plain_http_public_server(abs_account):
+    with pytest.raises(config_transfer.ConfigTransferError):
+        _import(abs_account, {'abs_server_url': 'http://8.8.8.8'})
+
+
+def test_audiobookshelf_feed_opt_out_round_trips_through_export_and_import(temp_db, monkeypatch):
+    monkeypatch.setattr(config_transfer, '_after_feed_commit', lambda *_args: [])
+    temp_db.create_podcast('example-podcast', 'https://example.com/a.xml', 'Example')
+    temp_db.update_podcast('example-podcast', abs_sync_excluded=1)
+    document = config_transfer.export_config(temp_db, '2.98.2')
+    feed = next(f for f in document['feeds'] if f['slug'] == 'example-podcast')
+    assert feed['settings']['abs_sync_excluded'] is True
+    temp_db.update_podcast('example-podcast', abs_sync_excluded=0)
+    preview = config_transfer.build_preview(temp_db, document, 'everything')
+    config_transfer.apply_config(temp_db, document, 'everything', None, preview['previewToken'])
+    assert temp_db.get_podcast_by_slug('example-podcast')['abs_sync_excluded'] == 1
+
+
+@pytest.mark.parametrize('key', ['abs_library_id', 'abs_folder_id'])
+def test_audiobookshelf_import_rejects_an_invalid_id(abs_account, key):
+    with pytest.raises(config_transfer.ConfigTransferError):
+        _import(abs_account, {key: 'has space'})
+    with pytest.raises(config_transfer.ConfigTransferError):
+        _import(abs_account, {key: 'x' * 201})
+
+
+def test_run_state_settings_are_declared_once_in_the_registry():
+    expected = {f'gpodder_{k}' for k in ('change_seq', 'changed_at', 'synced_seq', 'identity', 'last_success_at',
+                                         'last_error', 'attempts', 'next_attempt_at', 'device_registered',
+                                         'last_check_at')}
+    expected |= {f'abs_{k}' for k in ('enabled_at', 'identity', 'last_error', 'last_success_at', 'next_attempt_at',
+                                      'attempts')}
+    expected |= {f'community_{k}' for k in (
+        'sync_cursor', 'sync_full_pending', 'sync_last_success_at', 'sync_last_changed', 'sync_retry_at',
+        'ad_scopes_version', 'sync_languages', 'server_reachable', 'server_checked_at', 'server_contract',
+        'server_contract_checked_at', 'server_hold_until', 'server_hold_since', 'server_changed')}
+    assert config_transfer.RUN_STATE_SETTINGS == expected
+    assert expected <= config_transfer.EXCLUDED_SETTINGS and not expected & config_transfer.PORTABLE_SETTINGS

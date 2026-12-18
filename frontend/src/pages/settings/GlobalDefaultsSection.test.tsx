@@ -47,6 +47,8 @@ function Harness({ onCommit, overrides }: {
         onAutoProcessEnabledChange={() => {}}
         autoProcessMaxAgeHours={48}
         onAutoProcessMaxAgeHoursChange={() => {}}
+        feedAddBackfillCount={0}
+        onFeedAddBackfillCountChange={vi.fn()}
         dormantFeedDays={0}
         onDormantFeedDaysChange={() => {}}
         rssRefreshIntervalMinutes={minutes}
@@ -65,6 +67,12 @@ function Harness({ onCommit, overrides }: {
         onFeedItunesBlockChange={() => {}}
         requireManualApprovalDefault={false}
         onRequireManualApprovalDefaultChange={() => {}}
+        preciseCutEdges={false}
+        onPreciseCutEdgesChange={() => {}}
+        cutEdgePauseDropDb={15}
+        onCutEdgePauseDropDbChange={() => {}}
+        cutEdgeCrossfadeMs={40}
+        onCutEdgeCrossfadeMsChange={() => {}}
         heldWidenSeconds={0}
         onHeldWidenSecondsChange={() => {}}
         lowAdYieldAction="nothing"
@@ -97,6 +105,8 @@ function PodpingHarness({ onCommit }: { onCommit: (payload: PodpingState) => voi
         onAutoProcessEnabledChange={() => {}}
         autoProcessMaxAgeHours={48}
         onAutoProcessMaxAgeHoursChange={() => {}}
+        feedAddBackfillCount={0}
+        onFeedAddBackfillCountChange={vi.fn()}
         dormantFeedDays={0}
         onDormantFeedDaysChange={() => {}}
         rssRefreshIntervalMinutes={15}
@@ -115,6 +125,12 @@ function PodpingHarness({ onCommit }: { onCommit: (payload: PodpingState) => voi
         onFeedItunesBlockChange={() => {}}
         requireManualApprovalDefault={false}
         onRequireManualApprovalDefaultChange={() => {}}
+        preciseCutEdges={false}
+        onPreciseCutEdgesChange={() => {}}
+        cutEdgePauseDropDb={15}
+        onCutEdgePauseDropDbChange={() => {}}
+        cutEdgeCrossfadeMs={40}
+        onCutEdgeCrossfadeMsChange={() => {}}
         heldWidenSeconds={0}
         onHeldWidenSecondsChange={() => {}}
         lowAdYieldAction="nothing"
@@ -195,6 +211,22 @@ describe('GlobalDefaultsSection: Podping notifications toggle', () => {
   });
 });
 
+describe('GlobalDefaultsSection: feed add backfill', () => {
+  it('renders the field with its bounds and help text and commits a typed value', async () => {
+    const onChange = vi.fn();
+    render(<Harness onCommit={() => {}} overrides={{ onFeedAddBackfillCountChange: onChange }} />);
+    const input = screen.getByLabelText('Episodes to process when a feed is added') as HTMLInputElement;
+    expect(input.value).toBe('0');
+    expect(input.min).toBe('0');
+    expect(input.max).toBe('25');
+    expect(screen.getByText(/processed regardless of age\. 0 turns it off\./)).toBeDefined();
+    const user = userEvent.setup();
+    await user.clear(input);
+    await user.type(input, '5');
+    expect(onChange).toHaveBeenLastCalledWith(5);
+  });
+});
+
 describe('GlobalDefaultsSection: auto-process window', () => {
   it('renders the field with its help text and commits a typed value', async () => {
     const onChange = vi.fn();
@@ -203,7 +235,7 @@ describe('GlobalDefaultsSection: auto-process window', () => {
     expect(input.value).toBe('48');
     expect(input.min).toBe('1');
     expect(input.max).toBe('720');
-    expect(screen.getByText(/set it to cover the longest gap between runs/)).toBeDefined();
+    expect(screen.getByText(/Set it longer than the gap between runs/)).toBeDefined();
 
     const user = userEvent.setup();
     await user.clear(input);
@@ -230,7 +262,7 @@ describe('GlobalDefaultsSection: dormant feed days', () => {
     expect(input.value).toBe('0');
     expect(input.min).toBe('0');
     expect(input.max).toBe('3650');
-    expect(screen.getByText(/stops auto-processing new episodes/)).toBeDefined();
+    expect(screen.getByText(/pauses auto-processing until its next fetch/)).toBeDefined();
 
     const user = userEvent.setup();
     await user.clear(input);
@@ -260,6 +292,8 @@ function LowAdYieldHarness({ onCommit }: { onCommit: (payload: LowAdYieldState) 
         onAutoProcessEnabledChange={() => {}}
         autoProcessMaxAgeHours={48}
         onAutoProcessMaxAgeHoursChange={() => {}}
+        feedAddBackfillCount={0}
+        onFeedAddBackfillCountChange={vi.fn()}
         dormantFeedDays={0}
         onDormantFeedDaysChange={() => {}}
         rssRefreshIntervalMinutes={15}
@@ -278,6 +312,12 @@ function LowAdYieldHarness({ onCommit }: { onCommit: (payload: LowAdYieldState) 
         onFeedItunesBlockChange={() => {}}
         requireManualApprovalDefault={false}
         onRequireManualApprovalDefaultChange={() => {}}
+        preciseCutEdges={false}
+        onPreciseCutEdgesChange={() => {}}
+        cutEdgePauseDropDb={15}
+        onCutEdgePauseDropDbChange={() => {}}
+        cutEdgeCrossfadeMs={40}
+        onCutEdgeCrossfadeMsChange={() => {}}
         heldWidenSeconds={0}
         onHeldWidenSecondsChange={() => {}}
         lowAdYieldAction={lowAdYieldAction}
@@ -337,6 +377,8 @@ function EpisodeLogHarness({ onCommit }: { onCommit: (payload: EpisodeLogState) 
         onAutoProcessEnabledChange={() => {}}
         autoProcessMaxAgeHours={48}
         onAutoProcessMaxAgeHoursChange={() => {}}
+        feedAddBackfillCount={0}
+        onFeedAddBackfillCountChange={vi.fn()}
         dormantFeedDays={0}
         onDormantFeedDaysChange={() => {}}
         rssRefreshIntervalMinutes={15}
@@ -355,6 +397,12 @@ function EpisodeLogHarness({ onCommit }: { onCommit: (payload: EpisodeLogState) 
         onFeedItunesBlockChange={() => {}}
         requireManualApprovalDefault={false}
         onRequireManualApprovalDefaultChange={() => {}}
+        preciseCutEdges={false}
+        onPreciseCutEdgesChange={() => {}}
+        cutEdgePauseDropDb={15}
+        onCutEdgePauseDropDbChange={() => {}}
+        cutEdgeCrossfadeMs={40}
+        onCutEdgeCrossfadeMsChange={() => {}}
         heldWidenSeconds={0}
         onHeldWidenSecondsChange={() => {}}
         lowAdYieldAction="nothing"
@@ -417,6 +465,8 @@ function TextRecurrenceHintsHarness({ onCommit }: { onCommit: (payload: TextRecu
         onAutoProcessEnabledChange={() => {}}
         autoProcessMaxAgeHours={48}
         onAutoProcessMaxAgeHoursChange={() => {}}
+        feedAddBackfillCount={0}
+        onFeedAddBackfillCountChange={vi.fn()}
         dormantFeedDays={0}
         onDormantFeedDaysChange={() => {}}
         rssRefreshIntervalMinutes={15}
@@ -435,6 +485,12 @@ function TextRecurrenceHintsHarness({ onCommit }: { onCommit: (payload: TextRecu
         onFeedItunesBlockChange={() => {}}
         requireManualApprovalDefault={false}
         onRequireManualApprovalDefaultChange={() => {}}
+        preciseCutEdges={false}
+        onPreciseCutEdgesChange={() => {}}
+        cutEdgePauseDropDb={15}
+        onCutEdgePauseDropDbChange={() => {}}
+        cutEdgeCrossfadeMs={40}
+        onCutEdgeCrossfadeMsChange={() => {}}
         heldWidenSeconds={0}
         onHeldWidenSecondsChange={() => {}}
         lowAdYieldAction="nothing"
@@ -484,6 +540,62 @@ describe('GlobalDefaultsSection: Require manual approval toggle', () => {
   });
 });
 
+describe('GlobalDefaultsSection: Precise cut edges toggle', () => {
+  it('is off by default and reports the change when toggled', async () => {
+    const onChange = vi.fn();
+    render(<Harness onCommit={() => {}} overrides={{ preciseCutEdges: false, onPreciseCutEdgesChange: onChange }} />);
+    const toggle = screen.getByRole('switch', { name: 'Precise cut edges' });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await userEvent.setup().click(toggle);
+    expect(onChange).toHaveBeenCalledWith(true);
+    expect(screen.getByText(/nearest pause/)).toBeTruthy();
+  });
+
+  it('reflects the prop value when on', () => {
+    render(<Harness onCommit={() => {}} overrides={{ preciseCutEdges: true }} />);
+    const toggle = screen.getByRole('switch', { name: 'Precise cut edges' });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('renders pause drop and crossfade inputs and commits changes', async () => {
+    const onDropChange = vi.fn();
+    const onFadeChange = vi.fn();
+    render(
+      <Harness
+        onCommit={() => {}}
+        overrides={{
+          preciseCutEdges: true,
+          onCutEdgePauseDropDbChange: onDropChange,
+          onCutEdgeCrossfadeMsChange: onFadeChange,
+        }}
+      />,
+    );
+    const dropInput = screen.getByLabelText('Pause drop below speech (dB)') as HTMLInputElement;
+    const fadeInput = screen.getByLabelText('Cut edge crossfade (ms)') as HTMLInputElement;
+    expect(dropInput.value).toBe('15');
+    expect(dropInput.min).toBe('6');
+    expect(dropInput.max).toBe('40');
+    expect(fadeInput.value).toBe('40');
+    expect(fadeInput.min).toBe('0');
+    expect(fadeInput.max).toBe('200');
+    const user = userEvent.setup();
+    await user.clear(dropInput);
+    await user.type(dropInput, '12.5');
+    expect(onDropChange).toHaveBeenLastCalledWith(12.5);
+    await user.clear(fadeInput);
+    await user.type(fadeInput, '80');
+    expect(onFadeChange).toHaveBeenLastCalledWith(80);
+  });
+});
+
+describe('GlobalDefaultsSection: Precise cut edges inputs visibility', () => {
+  it('hides pause drop and crossfade inputs while the toggle is off', () => {
+    render(<Harness onCommit={() => {}} />);
+    expect(screen.queryByLabelText('Pause drop below speech (dB)')).toBeNull();
+    expect(screen.queryByLabelText('Cut edge crossfade (ms)')).toBeNull();
+  });
+});
+
 describe('GlobalDefaultsSection: Widen held ads', () => {
   it('sits right after Require manual approval with both effects in the help text', () => {
     render(<Harness onCommit={() => {}} />);
@@ -493,7 +605,7 @@ describe('GlobalDefaultsSection: Widen held ads', () => {
     expect(input.max).toBe('120');
     const approval = screen.getByRole('switch', { name: 'Require manual approval' });
     expect(approval.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText(/makes Adjust approve the held ad at once\. Applies to all feeds\./)).toBeDefined();
+    expect(screen.getByText(/Above 0, Adjust approves the ad at once\./)).toBeDefined();
   });
 
   it('commits a typed value', async () => {
@@ -515,7 +627,7 @@ describe('GlobalDefaultsSection: Mark served feeds private toggle', () => {
     expect(toggle.getAttribute('aria-checked')).toBe('true');
     await userEvent.setup().click(toggle);
     expect(onChange).toHaveBeenCalledWith(false);
-    expect(screen.getByText(/need to be added again/)).toBeTruthy();
+    expect(screen.getByText(/must be re-added/)).toBeTruthy();
   });
 });
 

@@ -22,6 +22,9 @@ export type EpisodeStatusCounts = Record<EpisodeStatusKey, number>;
 
 export type ProcessingMode = 'passthrough' | 'skip_detection' | 'keep_content' | 'standard' | 'cue_only';
 
+// Mode an episode was processed in; sponsorblock is recorded only, never a feed setting.
+export type ProcessedMode = ProcessingMode | 'sponsorblock';
+
 export interface Feed {
   slug: string;
   title: string;
@@ -106,6 +109,7 @@ export interface Feed {
   networkIdOverride?: string | null;
   autoProcessOverride?: boolean | null;
   autoProcessMaxAgeHoursOverride?: number | null;
+  audiobookshelfSyncExcluded?: boolean;
   languageOverride?: string | null;
   downloadUserAgentOverride?: string | null;
   feedUserAgentOverride?: string | null;
@@ -122,6 +126,10 @@ export interface Feed {
   chaptersInNotes?: 'on' | 'off' | null;
   // Review and rate links in served descriptions: null follows the global setting.
   reviewLinksInNotes?: 'on' | 'off' | null;
+  // Processing summary in served descriptions: null follows the global setting.
+  processingSummaryInNotes?: 'on' | 'off' | null;
+  // Publisher transcript and chapters in Skip ad detection mode: null follows the global setting.
+  usePublisherAssets?: 'on' | 'off' | null;
   // Per-feed auto-process queue priority (#625). Server always resolves to
   // one of the three values; null/absent reads as 'normal'.
   queuePriority?: 'high' | 'normal' | 'low' | null;
@@ -138,6 +146,7 @@ export interface Feed {
   cueSnapConfidenceOverride?: number | null;
   cueSnapLeadOverride?: number | null;
   cueSnapLagOverride?: number | null;
+  cueBlockReachOverride?: number | null;
   silenceSnapEnabled?: boolean | null;
   spliceVetoEnabled?: boolean | null;
   transitionSnapEnabled?: boolean | null;
@@ -180,6 +189,9 @@ export interface Feed {
   keepOriginalAudioOverride?: boolean | null;
   audioReplacementSoundOverride?: boolean | null;
   audioMp3StreamCopyOverride?: boolean | null;
+  audioNormalizeOverride?: boolean | null;
+  // Per-feed cut of speech-free gaps next to ads: null inherits the global setting.
+  vadGapCutSpeechlessOverride?: boolean | null;
   // Per-feed episode title blacklist: fnmatch glob patterns matched against
   // episode titles. A match is never queued or JIT-processed.
   titleSkipPatterns?: string[];
@@ -247,7 +259,11 @@ export interface EpisodeSummary {
   descriptionSkipped?: boolean;
   durationSkipped?: boolean;
   passthroughEnabled?: boolean | null;
+  processedMode?: ProcessedMode | null;
+  // Saved Whisper transcript exists; absent on rows from endpoints that do not send it.
+  transcriptAvailable?: boolean;
   hasBeenProcessed?: boolean;
+  audioRemoved?: boolean;
 }
 
 export interface AdDistributionZone {
@@ -285,6 +301,8 @@ export interface Episode {
   // True once any run has finished processing this episode. Stable across a
   // later reprocess, so the Process/Reprocess label does not flip back.
   hasBeenProcessed?: boolean;
+  // Processed before and the audio was purged; the server derives it.
+  audioRemoved?: boolean;
   ad_count?: number;
   hasOriginalAudio?: boolean;
   pendingReviewCount?: number;
@@ -305,6 +323,10 @@ export interface Episode {
   // no transcription/detection/LLM, even when the feed itself is not in
   // pass-through mode.
   passthroughEnabled?: boolean | null;
+  // Mode the last full run used; null before it was recorded.
+  processedMode?: ProcessedMode | null;
+  // Saved Whisper transcript exists; absent on rows from endpoints that do not send it.
+  transcriptAvailable?: boolean;
   sponsorBlock?: {
     state: 'waiting' | 'probing' | 'watching' | 'done' | 'exhausted' | 'llm' | null;
     attempts: number;
@@ -315,6 +337,9 @@ export interface Episode {
     submissions?: SbSubmission[];
     submitAllowed?: boolean;
     submitBlockReason?: SbCandidatesReason | null;
+    votes?: Record<string, SbVote>;
+    voteAllowed?: boolean;
+    voteBlockReason?: SbVoteBlockReason | null;
   } | null;
   rating?: EpisodeRating | null;
 }
@@ -342,6 +367,19 @@ export interface SbCandidatesResponse {
   allowed: boolean;
   reason: SbCandidatesReason | null;
   segments: SbCandidate[];
+}
+
+export type SbVoteBlockReason = 'disabled' | 'no_user_id';
+
+// One recorded vote on a SponsorBlock segment; `uuid` is set in a route response.
+export interface SbVote {
+  uuid?: string;
+  vote: 'up' | 'down';
+  status: 'sent' | 'failed';
+  httpStatus: number | null;
+  detail: string | null;
+  at: string;
+  origin: 'manual' | 'auto';
 }
 
 export interface SbSubmission {
@@ -408,6 +446,7 @@ export interface EpisodeDetail extends Episode {
   chapterNotes?: string;
   transcript?: string;
   originalTranscriptAvailable?: boolean;
+  // A saved Whisper transcript Re-detect can reuse; false for a publisher transcript.
   transcriptAvailable?: boolean;
   transcriptSource?: 'whisper' | 'upstream' | null;
   transcriptVttAvailable?: boolean;
@@ -536,6 +575,8 @@ interface ProcessingRunStats {
   // SponsorBlock-only run: marks are cut as given, so audio analysis did not run.
   audioAnalysisSkipped?: boolean;
   downloadedDuration?: number | null;
+  originalSizeBytes?: number | null;
+  processedSizeBytes?: number | null;
   transcriptSegments?: number;
   // failureClasses is absent when no window was lost; see CoverageGap for the
   // class names.
@@ -718,7 +759,11 @@ export interface AdSegment {
     reason: string;
   };
   reviewer_model?: string;
-  source?: 'reviewer' | 'validator';
+  source?: 'reviewer' | 'validator' | 'sponsorblock';
+  // Set on SponsorBlock markers: the segment UUID, the recorded vote, and whether this instance submitted it.
+  sb_uuid?: string;
+  sbVote?: SbVote | null;
+  sbOwn?: boolean;
   // Phase C held-for-review fields.
   held_for_review?: boolean;
   hold_reason?:
@@ -740,7 +785,9 @@ export interface AdSegment {
     | 'cue_low_confidence'
     | 'no_transcript_evidence'
     | 'transcript_differential_unreviewed'
-    | 'transcript_loop';
+    | 'transcript_loop'
+    | 'confirm_audio_changed'
+    | 'high_cut_share';
   // Set when processing closed this hold automatically (holdForReview off); the audio was left in.
   autoClosed?: boolean;
   closedHoldReason?: string | null;
@@ -923,6 +970,7 @@ export const SAME_AS_PASS = 'same_as_pass';
 export const SLOT_PRIMARY = 'primary';
 
 export const AUTO_PROCESS_WINDOW = { min: 1, max: 720, default: 48 } as const;
+export const FEED_ADD_BACKFILL = { min: 0, max: 25, default: 0 } as const;
 export const SLOT_SECONDARY = 'secondary';
 export const SAME_AS_DETECTION = 'same_as_detection';
 export type ProviderSlot = typeof SLOT_PRIMARY | typeof SLOT_SECONDARY;
@@ -972,6 +1020,7 @@ export interface Settings {
   whisperModel: SettingValue;
   autoProcessEnabled: SettingValueBoolean;
   autoProcessMaxAgeHours: SettingValueNumber;
+  feedAddBackfillCount: SettingValueNumber;
   maxFeedEpisodes: SettingValueNumber;
   podpingEnabled: SettingValueBoolean;
   rssRefreshIntervalMinutes: SettingValueNumber;
@@ -1063,6 +1112,7 @@ export interface Settings {
   audioCueSnapConfidence: SettingValueNumber;
   audioCueSnapLeadSeconds: SettingValueNumber;
   audioCueSnapLagSeconds: SettingValueNumber;
+  audioCueBlockReachSeconds: SettingValueNumber;
   audioCueCaptureMinSeconds: SettingValueNumber;
   audioCueCaptureMaxSeconds: SettingValueNumber;
   audioCueCaptureMaxIntroSeconds: SettingValueNumber;
@@ -1079,6 +1129,7 @@ export interface Settings {
   maxAdDurationSeconds: SettingValueNumber;
   maxAdDurationConfirmedSeconds: SettingValueNumber;
   maxLlmWindowAdSeconds: SettingValueNumber;
+  maxUncorroboratedCutShare: SettingValueNumber;
   positionalPriorEnabled: SettingValueBoolean;
   verificationMissHoldMinConfidence: SettingValueNumber;
   verificationMissAutocutMinConfidence: SettingValueNumber;
@@ -1089,10 +1140,13 @@ export interface Settings {
   differentialMeasuredCorrMax: SettingValueNumber;
   differentialHoldMinSeconds: SettingValueNumber;
   heldWidenSeconds: SettingValueNumber;
+  cutEdgePauseDropDb: SettingValueNumber;
+  cutEdgeCrossfadeMs: SettingValueNumber;
   daiDifferentialOverridesKeep: SettingValueBoolean;
   spliceVetoEnabled: SettingValueBoolean;
   audioAnalysisEnabled: SettingValueBoolean;
   spliceEvidenceEnabled: SettingValueBoolean;
+  vadGapCutSpeechlessAdjacent: SettingValueBoolean;
   vttTranscriptsEnabled: SettingValueBoolean;
   chaptersEnabled: SettingValueBoolean;
   chaptersMode: SettingValue;
@@ -1102,6 +1156,8 @@ export interface Settings {
   reasoningFallbackLevel: SettingValue;
   chaptersInNotes: SettingValueBoolean;
   reviewLinksInNotes: SettingValueBoolean;
+  processingSummaryInNotes: SettingValueBoolean;
+  usePublisherAssets: SettingValueBoolean;
   skipSecondPass: SettingValueBoolean;
   transcriptDifferentialEnabled: SettingValueBoolean;
   differentialFetchMode: SettingValue;
@@ -1124,6 +1180,7 @@ export interface Settings {
   // False when the primary provider is None; the UI reads this, never the provider string.
   llmEnabled: boolean;
   omitTemperature: SettingValueBoolean;
+  preciseCutEdges?: SettingValueBoolean;
   llmJsonSchemaEnabled: SettingValueBoolean;
   openaiBaseUrl: SettingValue;
   systemoneBaseUrl: SettingValue;
@@ -1203,6 +1260,7 @@ export interface Settings {
     whisperModel: string;
     autoProcessEnabled: boolean;
     autoProcessMaxAgeHours: number;
+    feedAddBackfillCount: number;
     maxFeedEpisodes: number;
     podpingEnabled: boolean;
     rssRefreshIntervalMinutes: number;
@@ -1246,6 +1304,7 @@ export interface Settings {
     minCutConfidence: number;
     llmProvider: LlmProvider;
     omitTemperature: boolean;
+    preciseCutEdges?: boolean;
     llmJsonSchemaEnabled: boolean;
     openaiBaseUrl: string;
     pricingSourceMode: string;
@@ -1311,6 +1370,7 @@ export interface Settings {
     audioCueSnapConfidence: number;
     audioCueSnapLeadSeconds: number;
     audioCueSnapLagSeconds: number;
+    audioCueBlockReachSeconds: number;
     audioCueCaptureMinSeconds: number;
     audioCueCaptureMaxSeconds: number;
     audioCueCaptureMaxIntroSeconds: number;
@@ -1327,6 +1387,7 @@ export interface Settings {
     maxAdDurationSeconds: number;
     maxAdDurationConfirmedSeconds: number;
     maxLlmWindowAdSeconds: number;
+    maxUncorroboratedCutShare: number;
     positionalPriorEnabled: boolean;
     verificationMissHoldMinConfidence: number;
     verificationMissAutocutMinConfidence: number;
@@ -1337,10 +1398,13 @@ export interface Settings {
     differentialMeasuredCorrMax: number;
     differentialHoldMinSeconds: number;
     heldWidenSeconds: number;
+    cutEdgePauseDropDb: number;
+    cutEdgeCrossfadeMs: number;
     daiDifferentialOverridesKeep: boolean;
     spliceVetoEnabled: boolean;
     audioAnalysisEnabled: boolean;
     spliceEvidenceEnabled: boolean;
+    vadGapCutSpeechlessAdjacent: boolean;
   };
 }
 
@@ -1375,6 +1439,7 @@ export interface UpdateSettingsPayload {
   whisperModel?: string;
   autoProcessEnabled?: boolean;
   autoProcessMaxAgeHours?: number;
+  feedAddBackfillCount?: number;
   maxFeedEpisodes?: number;
   podpingEnabled?: boolean;
   rssRefreshIntervalMinutes?: number;
@@ -1392,6 +1457,7 @@ export interface UpdateSettingsPayload {
   onlyExposeProcessedDefault?: boolean;
   feedItunesBlock?: boolean;
   requireManualApprovalDefault?: boolean;
+  preciseCutEdges?: boolean;
   whatsNewOnUpgrade?: boolean;
   detectShowSegments?: boolean;
   snipShortAsks?: boolean;
@@ -1462,6 +1528,7 @@ export interface UpdateSettingsPayload {
   audioCueSnapConfidence?: number;
   audioCueSnapLeadSeconds?: number;
   audioCueSnapLagSeconds?: number;
+  audioCueBlockReachSeconds?: number;
   audioCueCaptureMinSeconds?: number;
   audioCueCaptureMaxSeconds?: number;
   audioCueCaptureMaxIntroSeconds?: number;
@@ -1478,6 +1545,7 @@ export interface UpdateSettingsPayload {
   maxAdDurationSeconds?: number;
   maxAdDurationConfirmedSeconds?: number;
   maxLlmWindowAdSeconds?: number;
+  maxUncorroboratedCutShare?: number;
   positionalPriorEnabled?: boolean;
   verificationMissHoldMinConfidence?: number;
   verificationMissAutocutMinConfidence?: number;
@@ -1488,10 +1556,13 @@ export interface UpdateSettingsPayload {
   differentialMeasuredCorrMax?: number;
   differentialHoldMinSeconds?: number;
   heldWidenSeconds?: number;
+  cutEdgePauseDropDb?: number;
+  cutEdgeCrossfadeMs?: number;
   daiDifferentialOverridesKeep?: boolean;
   spliceVetoEnabled?: boolean;
   audioAnalysisEnabled?: boolean;
   spliceEvidenceEnabled?: boolean;
+  vadGapCutSpeechlessAdjacent?: boolean;
   vttTranscriptsEnabled?: boolean;
   chaptersEnabled?: boolean;
   chaptersMode?: 'auto' | 'generate' | 'off';
@@ -1501,6 +1572,8 @@ export interface UpdateSettingsPayload {
   reasoningFallbackLevel?: 'auto' | 'low' | 'none';
   chaptersInNotes?: boolean;
   reviewLinksInNotes?: boolean;
+  processingSummaryInNotes?: boolean;
+  usePublisherAssets?: boolean;
   skipSecondPass?: boolean;
   transcriptDifferentialEnabled?: boolean;
   differentialFetchMode?: 'auto' | 'on' | 'off';
@@ -1700,6 +1773,7 @@ export interface SystemStatus {
     whisperModel: string;
     whisperDevice: string;
     baseUrl: string;
+    baseUrlSource?: 'env' | 'saved' | 'default';
   };
   stats: {
     totalTimeSaved: number;

@@ -2,7 +2,7 @@ import type { DropdownMenuItem } from '../components/DropdownMenu';
 import type { ProcessingMode } from '../api/types';
 import { sentenceCase } from './format';
 
-interface MenuCopy { subtitle: string; tooltip: string }
+interface MenuCopy { subtitle: string; tooltip: string; title?: string }
 
 interface ReprocessMenuCopy {
   reprocess: MenuCopy;
@@ -17,11 +17,11 @@ const DEFAULT_COPY: ReprocessMenuCopy = {
   },
   full: {
     subtitle: 'Skip patterns, AI only',
-    tooltip: 'Skip pattern DB, AI analyzes everything fresh',
+    tooltip: 'Skip patterns; AI analyzes everything fresh',
   },
   redetect: {
     subtitle: 'Keep transcript, re-cut',
-    tooltip: 'Re-run ad detection and re-cut using the existing transcript (skips re-transcription)',
+    tooltip: 'Re-detect ads and re-cut from the existing transcript',
   },
 };
 
@@ -31,12 +31,13 @@ const YOUTUBE_COPY: ReprocessMenuCopy = {
     tooltip: 'Refresh SponsorBlock marks and captions. Learned patterns run, the LLM only when there are no marks.',
   },
   full: {
-    subtitle: 'Marks, patterns + pass 1 LLM',
-    tooltip: 'Also run pass 1 LLM detection even though SponsorBlock has marks',
+    title: 'Reprocess with AI',
+    subtitle: 'Marks + AI, skip patterns',
+    tooltip: 'Run AI detection on this episode even when SponsorBlock has marks. Learned patterns are skipped and the marks are still cut.',
   },
   redetect: {
-    subtitle: 'Keep transcript, add pass 1 LLM',
-    tooltip: 'Keep the transcript and run pass 1 LLM detection on it',
+    subtitle: 'Keep transcript, add AI detection',
+    tooltip: 'Keep the transcript and run AI detection on it. SponsorBlock marks are still cut.',
   },
 };
 
@@ -93,8 +94,13 @@ const REDETECT_OFF_LABELS: Partial<Record<ProcessingMode, string>> = {
   cue_only: 'cue-only',
 };
 
-// Why Re-detect is off for a feed mode, or undefined when it can run.
-export function redetectOffTooltip(mode?: ProcessingMode): string | undefined {
+// An explicit detection reprocess processes the episode even on a pass-through feed.
+export const PASSTHROUGH_OVERRIDE_NOTE = "Overrides this feed's pass-through";
+
+// Why Re-detect is off for a feed mode, or undefined when it can run. `liftsPassthrough` is true when the
+// action is an explicit reprocess, or the episode was already processed by one, so pass-through does not apply.
+export function redetectOffTooltip(mode?: ProcessingMode, liftsPassthrough = false): string | undefined {
+  if (mode === 'passthrough' && liftsPassthrough) return undefined;
   const label = mode ? REDETECT_OFF_LABELS[mode] : undefined;
   return label ? `Ad detection is off because this feed runs in ${label} mode` : undefined;
 }
@@ -108,8 +114,13 @@ export interface ReprocessMenuContext {
   processingMode?: ProcessingMode;
   neverProcessed: boolean;
   hasOriginalAudio?: boolean;
-  // undefined means unknown (list rows): offer Re-detect and let the server reject a missing transcript.
+  // undefined means unknown: offer Re-detect and let the server validate.
   transcriptAvailable?: boolean;
+}
+
+// Title of the full-reprocess item for this feed type and LLM state.
+export function fullReprocessTitle(feedType?: string, llmEnabled = true): string {
+  return reprocessMenuCopy(feedType, llmEnabled).full.title ?? REPROCESS_MODE_LABELS.full;
 }
 
 // One definition for the episode page and the row menu so labels, order and rules cannot drift.
@@ -118,7 +129,7 @@ export function reprocessMenuItems(
   modes: readonly ReprocessMenuMode[],
 ): ReprocessMenuItem[] {
   const copy = reprocessMenuCopy(ctx.feedType, ctx.llmEnabled);
-  const offTooltip = redetectOffTooltip(ctx.processingMode);
+  const offTooltip = redetectOffTooltip(ctx.processingMode, true);
   const items: Record<ReprocessMenuMode, ReprocessMenuItem | null> = {
     reprocess: {
       title: ctx.neverProcessed ? 'Process' : REPROCESS_MODE_LABELS.reprocess,
@@ -127,7 +138,7 @@ export function reprocessMenuItems(
       mode: 'reprocess',
     },
     full: {
-      title: REPROCESS_MODE_LABELS.full,
+      title: fullReprocessTitle(ctx.feedType, ctx.llmEnabled),
       subtitle: copy.full.subtitle,
       tooltip: copy.full.tooltip,
       mode: 'full',

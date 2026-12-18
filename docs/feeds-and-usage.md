@@ -6,15 +6,15 @@
 
 Adding a podcast on a phone and playing it in a podcast app without its ads, start to finish. Portrait cut and the file itself in [Videos](videos/README.md).
 
-https://github.com/user-attachments/assets/8a997cba-20a1-40aa-b437-058d57306f45
+https://github.com/user-attachments/assets/ee8f862a-2a66-4e62-bc5c-bee98fa96c97
 
 ## Finding Podcast RSS Feeds
 
-MinusPod includes a built-in podcast search on the Add Feed page. It works out of the box using Apple's iTunes directory, which needs no account or API key. To use [PodcastIndex.org](https://podcastindex.org) instead, pick it under Settings > Podcast search, get free API credentials at [api.podcastindex.org/signup](https://api.podcastindex.org/signup), and add them there. The **Test connection** button sends a signed one-result search to check the credentials. Installs that already had PodcastIndex credentials before the provider option existed keep using PodcastIndex until they choose otherwise.
+MinusPod has a built-in podcast search on the Add Feed page. It uses Apple's iTunes directory by default, which needs no account or API key. To use [PodcastIndex.org](https://podcastindex.org) instead, pick it under Settings > Podcast search, get free API credentials at [api.podcastindex.org/signup](https://api.podcastindex.org/signup), and add them there. The **Test connection** button sends a signed one-result search to check the credentials. Installs that already had PodcastIndex credentials before the provider option existed keep using PodcastIndex until they choose otherwise.
 
 ![Podcast search on the Add Feed page, Dracula dark theme](images/podcast-search-dark.png)
 
-You can also find RSS feeds manually:
+To find RSS feeds manually:
 
 1. **Podcast website** - Look for "RSS" link in footer or subscription options
 2. **Apple Podcasts** - Search on [podcastindex.org](https://podcastindex.org) using the Apple Podcasts URL
@@ -26,7 +26,7 @@ You can also find RSS feeds manually:
 
 ### No RSS feed at all
 
-If a show never had an RSS feed to begin with, such as your own recordings or an archive of downloaded episodes, see [Local Feeds](local-feeds.md) for building a feed from your own audio files instead of finding one to subscribe to. For a show that only exists on YouTube, see [YouTube Feeds](youtube-feeds.md).
+If a show never had an RSS feed to begin with, such as your own recordings or an archive of downloaded episodes, see [Local Feeds](local-feeds.md). That page covers building a feed from your own audio files instead of finding one to subscribe to. For a show that only exists on YouTube, see [YouTube Feeds](youtube-feeds.md).
 
 ## Usage
 
@@ -35,7 +35,32 @@ Add your modified feed URL to any podcast app:
 http://your-server:8000/your-feed-slug
 ```
 
-The feed URL is shown in the web UI and can be copied to clipboard.
+The web UI shows the feed URL and can copy it to the clipboard.
+
+### Transcripts
+
+In **Settings > Transcripts and chapters**, enable **Generate VTT
+Transcripts**. When a processed episode has a WebVTT transcript, its served RSS
+item includes a `podcast:transcript` link with `type="text/vtt"`. A podcast app
+that supports this tag can discover the transcript from the MinusPod feed.
+Some processing modes can finish without a transcript; see
+[Episode Processing Workflows](workflows.md).
+
+A custom player integration can keep the original podcast subscription and
+read the transcript link from the matching item in MinusPod's served feed.
+Fetch the advertised URL rather than constructing a transcript endpoint.
+Preserve its feed-key query string when authentication is enabled, and treat
+that URL as a credential. See [Security, Storage & Custom Assets](security-and-storage.md).
+
+The transcript timestamps describe MinusPod's processed audio. Pair them with
+that audio for highlighting or tap-to-seek. If playback falls back to the
+publisher's original audio, disable those timed interactions until the player
+has a matching transcript or a time mapping. Do not use the cut transcript's
+timestamps to locate ads in the original audio.
+
+This uses MinusPod's existing RSS and WebVTT interfaces; no server patch is
+needed. See [Podcasting 2.0](podcasting-2.0.md#regenerated-for-the-processed-audio)
+for how transcripts are adjusted after cuts.
 
 For Pocket Casts on Android, a standalone build plays MinusPod's ad-free
 audio, transcripts, and chapters directly; see [Pocket Casts Android](pocket-casts-android.md).
@@ -50,18 +75,69 @@ SSRF_REQUEST_FILTER_WHITELIST=minuspod.local,192.168.1.100
 
 This is a comma-separated list of domains excluded from Audiobookshelf's SSRF filter. See [Audiobookshelf Security docs](https://www.audiobookshelf.org/docs/#security) for details.
 
+MinusPod can also send new episodes to an Audiobookshelf library as they finish processing. See [Audiobookshelf sync](audiobookshelf-sync.md).
+
 ### Feeds on a private or LAN host
 
-MinusPod validates feed source URLs and blocks private/loopback/LAN addresses by default (SSRF protection). If a feed source is on a private address (a LAN Audiobookshelf server or a self-hosted feed), you have two options:
+MinusPod blocks private, loopback and LAN feed source addresses by default (SSRF protection). If a feed source is on a private address (a LAN Audiobookshelf server or a self-hosted feed), there are two options:
 
-- Recommended: list only the hosts you need in `MINUSPOD_PRIVATE_FEED_HOSTS`, a comma-separated mix of hostnames, IP addresses and CIDR ranges, for example `MINUSPOD_PRIVATE_FEED_HOSTS=nas.lan,192.168.1.0/24`. A hostname entry allows that exact name (case-insensitive) on any private address. An IP or CIDR entry allows any hostname that resolves entirely inside the range. Loopback, link-local, unspecified and cloud metadata addresses are allowed only by an exact single-address entry (a bare IP, `/32` or `/128`): never by a hostname, and never by a wider range such as `127.0.0.0/8`, `169.254.0.0/16` or `fd00::/8`. Other private hosts stay blocked.
+- Recommended: list only the hosts you need in `MINUSPOD_PRIVATE_FEED_HOSTS`, a comma-separated mix of hostnames, IP addresses and CIDR ranges, for example `MINUSPOD_PRIVATE_FEED_HOSTS=nas.lan,192.168.1.0/24`.
+  - A hostname entry allows that exact name (case-insensitive) on any private address.
+  - An IP or CIDR entry allows any hostname that resolves entirely inside the range.
+  - Loopback, link-local, unspecified and cloud metadata addresses are allowed only by an exact single-address entry (a bare IP, `/32` or `/128`). A hostname or a wider range such as `127.0.0.0/8`, `169.254.0.0/16` or `fd00::/8` never allows them.
+  - Other private hosts stay blocked.
 - All or nothing: `MINUSPOD_ALLOW_PRIVATE_FEED_HOSTS=true` allows every private feed source address and skips the port check.
 
 Feed URLs must use port 80, 443, 8080 or 8443, otherwise the add fails with "Blocked port". To use another port on a listed host, add it to the entry as `host:port`, for example `MINUSPOD_PRIVATE_FEED_HOSTS=nas.lan:8000,192.168.1.7:3000,[fd00::5]:3000`. The entry also allows that host on the default ports, opens only that exact port, and applies to a hostname or a single IP, not a CIDR range.
 
 Both variables apply to feed source URLs only (adding, editing, importing and refreshing a feed, and redirects from them). Episode audio and artwork URLs found inside a feed stay on the strict check. Neither variable can be changed from the UI.
 
-## Served feeds are marked private
+### When episodes appear in the feed
+
+A subscribed feed lists an episode as soon as MinusPod discovers it, before it is processed. The enclosure points at MinusPod, so playing or downloading an episode that is not processed yet starts processing on demand, even on a feed with auto-process off. The app gets HTTP 503 with a `Retry-After` header until the cut is ready, then the file. See [How It Works > Processing Queue](how-it-works.md#processing-queue).
+
+| Setting | Where | Effect |
+|---|---|---|
+| Hide unprocessed | Feed Settings, per feed: Inherit, On or Off | On lists only episodes that finished processing. Off lists every discovered episode. Inherit follows the global default. |
+| Only expose processed episodes in feed | Settings > Global defaults | The default for feeds set to Inherit. Off by default. |
+| Require manual approval | Settings > Global defaults, and per feed | Holds a finished episode out of the feed until you approve it. An episode that has not finished processing is not held. |
+
+- A dormant feed that also hides unprocessed episodes leaves new episodes out of the feed, so an app cannot request them on demand. See [Dormant feeds](configuration.md#dormant-feeds).
+- A held episode answers requests for its audio with 503 and `{"error": "awaiting_approval"}`.
+- Local feeds list every episode whatever its processing state, newest first, and are never filtered by Hide unprocessed. An episode held for approval is the one exception. The per-feed Hide unprocessed and Require manual approval selects are not shown for them. Their audio is served as uploaded until processing finishes, so a play never waits.
+- YouTube feeds list every discovered episode up to the feed's cap. Hide unprocessed applies to them but keeps only episodes with a published file, including one being reprocessed. See [YouTube Feeds](youtube-feeds.md#how-processing-works).
+- A feed filter set to Hide from feed removes matching episodes from the list. With Keep in feed with original audio the episode stays listed and a play redirects (302) to the original audio without processing. See [Title blacklist](configuration.md#title-blacklist).
+- A client on the blocked user agent list never starts processing; it is redirected to the original audio. See [Blocked user agents for just-in-time processing](configuration.md#blocked-user-agents-for-just-in-time-processing).
+- An episode that failed permanently answers with 410. HEAD requests never start processing; they proxy the upstream headers.
+
+## Pocket Casts
+
+Pocket Casts requests an unprocessed episode as soon as it sees it in the feed, which starts processing on feeds that list unprocessed episodes. See [When episodes appear in the feed](#when-episodes-appear-in-the-feed).
+
+Pocket Casts fetches feeds from its own servers, so the feed URL must be public. A LAN or VPN-only address cannot be added; see [Local access](security-and-storage.md#local-access).
+
+### Recommended setup
+
+Turn on **Authenticated feeds** (Settings > Data and security > Authenticated feeds, described in [Security, Storage & Custom Assets](security-and-storage.md#authenticated-feeds-optional)) and subscribe with the keyed feed URL. A keyed URL is one only your instance's subscribers use. The key rides on the RSS, MP3, transcript, chapter and artwork URLs, so every request Pocket Casts makes for the show is authenticated. Pocket Casts has not fetched that URL before, so it sidesteps the stale copy described under [Served feeds are marked private](#served-feeds-are-marked-private).
+
+If a WAF rule on the feed host filters by user agent, it must accept the Pocket Casts user agent. See the [Cloudflare WAF example](security-and-storage.md).
+
+### Pocket Casts transcripts
+
+MinusPod adds the `podcast:transcript` tag to an episode only after it is processed and a transcript exists. **Generate VTT Transcripts** must also be on (see [Transcripts](#transcripts) above). Until then the served feed carries no transcript URL for the episode.
+
+- A publisher's transcript is never passed through on a processed episode, because its timestamps would not match the cut audio.
+- Two cases use it, and both serve MinusPod's own VTT, not the publisher's URL:
+  - A pass-through episode: MinusPod imports a timed upstream transcript. See [Podcasting 2.0](podcasting-2.0.md#regenerated-for-the-processed-audio).
+  - A Skip ad detection feed with **Use publisher transcript and chapters** on: a timed transcript that fits the audio replaces Whisper, and cues that overlap a cut are left out. See [Skip Ad Detection](how-it-works.md#skip-ad-detection).
+
+An episode Pocket Casts read before it was processed has no feed transcript until the app reads the feed again. The app may show its own transcript option for it, which can need a Pocket Casts subscription. If an episode still shows no feed transcript after it is processed, use the `?fresh=1` workaround below.
+
+### Check the feed
+
+Open the served feed URL and look for `<podcast:transcript ...>` inside the episode's `<item>`, then open the `url` it names. If the tag is there and the URL opens, the feed is correct for that episode.
+
+### Served feeds are marked private
 
 Pocket Casts matches an added feed to a public listing when the Title,
 Author, Website URL and Thumbnail URL match, then shows the public show's
@@ -79,10 +155,9 @@ feed and add it again.
 Pocket Casts fetches feeds from its own servers and keeps what it fetched for a
 feed URL. If you first added a URL while it returned the wrong content (a wrong
 address, the private tag off, or ads not yet removed), removing and re-adding
-the same URL can keep showing the old copy. Adding the feed
-again under a URL Pocket Casts has not seen works around it. Append a query string such
-as `?fresh=1`, or `&fresh=1` after an existing `?key=`. MinusPod ignores unknown
-query parameters and serves the same feed.
+that URL can keep showing the old copy.
+
+To work around it, add the feed under a URL Pocket Casts has not seen: append `?fresh=1`, or `&fresh=1` after an existing `?key=`. MinusPod ignores unknown query parameters and serves the same feed.
 
 ## Episode type
 
@@ -95,10 +170,10 @@ that have dropped out of the source feed.
 
 Two read-only endpoints expose the LLM call ledger for cost tracking: `GET /api/v1/stats/model-usage` breaks down spend by provider and model, and `GET /api/v1/stats/episode-costs` breaks it down by episode instead. Both are paginated (`page`, `limit`), sortable (`sortBy`, `sortDir`), and filterable by date range (`from`, `to`, whole days of the optional `tz` time zone, default UTC), `podcastSlug`, `provider`, and `model`.
 
-Spend includes failed calls that were still billed by the provider, not just successful ones. A model's cost can be `unknown` if MinusPod has no pricing data for it; `model-usage` reports these separately as `unknownCostCount` rather than folding them into the total as zero. `episode-costs` distinguishes an episode's most recent processing run (`latestRunCostUsd`) from its lifetime total across every run (`cumulativeCostUsd`), which differ once an episode has been reprocessed.
+Spend includes failed calls that the provider still billed. A model's cost can be `unknown` if MinusPod has no pricing data for it; `model-usage` reports these separately as `unknownCostCount` rather than folding them into the total as zero. `episode-costs` distinguishes an episode's most recent processing run (`latestRunCostUsd`) from its lifetime total across every run (`cumulativeCostUsd`), which differ once an episode has been reprocessed.
 
 See `openapi.yaml` for full parameter and response details.
 
 ---
 
-[< Docs index](README.md) | [Project README](../README.md)
+[< Docs index](README.md) | [Project README](../README.md) | [Feature index](feature-index.md)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from audio_enforcer import AudioEnforcer
-from cancel import CANCEL_EXCEPTIONS, _check_cancel
+from cancel import STOP_EXCEPTIONS, _check_cancel
 from llm_client import (
     get_llm_client, get_api_key, route_has_credential, LLMClient,
     is_connectivity_error, is_retryable_error, is_not_found_error,
@@ -37,13 +37,16 @@ from utils.llm_call import (
     call_llm, call_llm_for_window, schema_format_for, window_loss_class, window_stop_signal,
 )
 from utils.markers import (
+    is_sponsorblock_marker, learned_pattern_source,
     DAI_CORE_SPANS,
     DAI_PROBE_SPANS,
     HAS_UNPLACED_PATTERN_MEMBER,
     PATTERN_EDGE_UNPLACED,
+    PATTERN_OPEN_EDGE,
     TRANSCRIPT_SPAN,
     carve_fragment,
     dai_probe_window,
+    drop_closed_open_edge,
     estimated_text_bounds,
     finite_number,
     inherit_edge,
@@ -773,8 +776,13 @@ def _with_category_span(entry: dict) -> dict:
     return entry
 
 
+# Users read "intro" and "outro" as the show's, so a phrase match names the ad's own lines.
+_EVIDENCE_KIND_WORDS = {'intro': 'opening line', 'outro': 'closing line'}
+
+
 def _pattern_match_evidence(match, kind: str) -> str:
     """Kind, quoted matched text, and score for the marker reason."""
+    kind = _EVIDENCE_KIND_WORDS.get(kind, kind)
     pct = f'{match.confidence:.0%}'
     matched = (getattr(match, 'matched_text', None) or '').strip()
     if matched:
@@ -784,6 +792,7 @@ def _pattern_match_evidence(match, kind: str) -> str:
 
 _SPONSOR_MATCH_STAGES = ('fingerprint', 'text_pattern')
 LEARNABLE_STAGES = frozenset({'claude', 'sponsorblock'})
+UNNAMED_LEARNING_CATEGORIES = frozenset({'sponsor', 'self_promo'})
 
 
 def _known_sponsor_matchers(ads: list[dict],
@@ -1585,7 +1594,7 @@ class AdDetector:
             percent = progress_base + int((done / total) * progress_range)
             try:
                 progress_callback(f"detecting:{done}/{total}", percent)
-            except CANCEL_EXCEPTIONS:
+            except STOP_EXCEPTIONS:
                 raise
             except Exception as e:
                 logger.warning(f"progress_callback raised: {e}")
@@ -1631,7 +1640,7 @@ class AdDetector:
                 try:
                     ordered[i] = fut.result()
                     _report_progress()
-                except CANCEL_EXCEPTIONS:
+                except STOP_EXCEPTIONS:
                     stop_event.set()
                     for pending in futures:
                         pending.cancel()
@@ -1726,7 +1735,7 @@ class AdDetector:
                 for fut in as_completed(futures):
                     try:
                         _handle(futures[fut], fut.result)
-                    except CANCEL_EXCEPTIONS:
+                    except STOP_EXCEPTIONS:
                         for pending in futures:
                             pending.cancel()
                         raise
@@ -2259,7 +2268,7 @@ class AdDetector:
                 "windows_failure_classes": window_losses,
             }
 
-        except CANCEL_EXCEPTIONS:
+        except STOP_EXCEPTIONS:
             raise
         except Exception as e:
             logger.error(f"[{slug}:{episode_id}] Ad detection failed: {e}")
@@ -2582,6 +2591,9 @@ class AdDetector:
         _check_cancel(cancel_event, slug, episode_id)
 
         # Stage 2: Text Pattern Matching (skip if skip_patterns=True)
+        pattern_language = None
+        if self.text_pattern_matcher and (not skip_patterns or false_positive_texts):
+            pattern_language = get_pattern_language(self.db, slug=slug)
         if not skip_patterns and self.text_pattern_matcher:
             try:
                 logger.info(f"[{slug}:{episode_id}] Stage 2: Text pattern matching")
@@ -2589,7 +2601,7 @@ class AdDetector:
                     drop_loop_cues(segments, find_loop_runs(segments) if loop_runs is None else loop_runs),
                     podcast_id=podcast_id,
                     network_id=network_id,
-                    language=get_pattern_language(self.db, slug=slug),
+                    language=pattern_language,
                     dai_platform=dai_platform,
                 )
 
@@ -2717,7 +2729,7 @@ class AdDetector:
                         result = {"ads": inverted, "status": "success",
                                   "raw_response": "", "prompt": "keep-content inversion",
                                   "model": model}
-                except CANCEL_EXCEPTIONS:
+                except STOP_EXCEPTIONS:
                     raise
                 except Exception as e:
                     logger.warning(f"[{slug}:{episode_id}] keep-content errored, "
@@ -2828,7 +2840,7 @@ class AdDetector:
                     ad_text = self._get_segment_text(segments, portion['start'], portion['end'])
                     if ad_text and len(ad_text) >= 50:
                         is_fp, similarity = self.text_pattern_matcher.matches_false_positive(
-                            ad_text, false_positive_texts
+                            ad_text, false_positive_texts, language=pattern_language
                         )
                         if is_fp:
                             logger.info(f"[{slug}:{episode_id}] Skipping portion "
@@ -2912,6 +2924,8 @@ class AdDetector:
         # Unmeasured whoever wrote the pattern, defined ones included: the validator holds it.
         if detection_stage == 'text_pattern' and span_estimated:
             entry['has_estimated_pattern_member'] = True
+        if detection_stage == 'text_pattern' and getattr(match, 'open_edge', None):
+            entry[PATTERN_OPEN_EDGE] = match.open_edge
         if getattr(match, 'edge_unplaced', False):
             entry[PATTERN_EDGE_UNPLACED] = True
             entry[HAS_UNPLACED_PATTERN_MEMBER] = True
@@ -3014,8 +3028,8 @@ class AdDetector:
         if ad.get('_skip_pattern_learning'):
             return False
 
-        # A category label names no sponsor, so a text pattern from it is always rejected.
-        if ad.get('label_sponsor'):
+        # A category label names no sponsor; only a SponsorBlock sponsor or self-promo read is learned without one.
+        if ad.get('label_sponsor') and not self._learns_unnamed(ad):
             return False
 
         if ad.get('detection_stage') not in LEARNABLE_STAGES:
@@ -3049,6 +3063,11 @@ class AdDetector:
                 return False
 
         return True
+
+    @classmethod
+    def _learns_unnamed(cls, ad: dict) -> bool:
+        """A SponsorBlock sponsor or self-promo marker learns a sponsorless pattern when no name was found."""
+        return is_sponsorblock_marker(ad) and ad.get('category') in UNNAMED_LEARNING_CATEGORIES
 
     @staticmethod
     def _learning_candidates(ad: dict, min_piece_s: float) -> list[dict]:
@@ -3164,9 +3183,10 @@ class AdDetector:
 
     def _create_pattern_and_fingerprint(
         self, ad: dict, segments: list[dict], sponsor: str,
-        podcast_id: str, episode_id: str | None, audio_path: str | None, queue_cleanup: bool = False
+        podcast_id: str, episode_id: str | None, audio_path: str | None, queue_cleanup: bool = False,
+        allow_unnamed: bool = False,
     ) -> bool:
-        """Create a text pattern and optional audio fingerprint for an ad.
+        """Create a text pattern and optional audio fingerprint for an ad; a SponsorBlock marker stores source sponsorblock.
 
         Returns True if a pattern was created."""
         start, end = learning_bounds(ad)
@@ -3182,6 +3202,8 @@ class AdDetector:
                 category=ad.get('category'),
                 ad=ad,
                 queue_cleanup=queue_cleanup,
+                source=learned_pattern_source(ad),
+                allow_unnamed=allow_unnamed,
             )
 
             if pattern_ids:
@@ -3261,15 +3283,18 @@ class AdDetector:
             if not self._ad_passes_learning_filters(candidate, min_confidence):
                 continue
 
-            if candidate.get('_cut_down'):
+            unnamed = bool(candidate.get('label_sponsor'))
+            if unnamed:
+                sponsor = None
+            elif candidate.get('_cut_down'):
                 sponsor = self._cut_down_piece_sponsor(candidate, segments)
             else:
                 sponsor = self._resolve_sponsor_for_learning(candidate)
-            if not sponsor:
+            if not sponsor and not unnamed:
                 continue
 
-            if self._sponsor_blocked_by_gates(sponsor, active_pattern_sponsors, registry_names,
-                                              segments, learning_bounds(candidate)):
+            if sponsor and self._sponsor_blocked_by_gates(sponsor, active_pattern_sponsors, registry_names,
+                                                          segments, learning_bounds(candidate)):
                 continue
 
             if candidate.get('_member_of'):
@@ -3280,7 +3305,8 @@ class AdDetector:
             if queue_cleanup is None:
                 queue_cleanup = bool(self.db) and auto_review_can_run(self.db)
             if self._create_pattern_and_fingerprint(
-                candidate, segments, sponsor, podcast_id, episode_id, audio_path, queue_cleanup
+                candidate, segments, sponsor, podcast_id, episode_id, audio_path, queue_cleanup,
+                allow_unnamed=unnamed,
             ):
                 patterns_created += 1
 
@@ -3487,6 +3513,8 @@ class AdDetector:
                     last['span_estimated'] = current.get('span_estimated', False)
                     if current.get(PATTERN_EDGE_UNPLACED):
                         last[PATTERN_EDGE_UNPLACED] = True
+                    if current.get(PATTERN_OPEN_EDGE):
+                        last[PATTERN_OPEN_EDGE] = current[PATTERN_OPEN_EDGE]
                     for key in ('text_start', 'text_end'):
                         if key in current:
                             last[key] = current[key]
@@ -3556,6 +3584,7 @@ class AdDetector:
             marker.pop(_CATEGORY_SPAN, None)
             marker.pop(_LABEL_SPAN, None)
             marker.pop(_MEMBER_STAGES, None)
+            drop_closed_open_edge(marker)
 
         return merged
 
@@ -3821,7 +3850,7 @@ class AdDetector:
                 "windows_failure_classes": window_losses,
             }
 
-        except CANCEL_EXCEPTIONS:
+        except STOP_EXCEPTIONS:
             raise
         except Exception as e:
             logger.error(f"[{slug}:{episode_id}] Verification detection failed: {e}")

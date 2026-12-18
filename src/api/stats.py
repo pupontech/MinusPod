@@ -12,10 +12,12 @@ from api import (
 )
 import community_consent
 import episode_runs
+from config import resolve_download_history_retention_days, resolve_jit_blocked_user_agents
 # The ledger's own billable predicate, so this endpoint lists exactly the rows
 # the totals are summed from rather than re-deriving the rule.
 from database.stats import _day_window, _ledger_row_is_billable
 from utils.time import parse_iso_utc, resolve_display_timezone
+from youtube import sponsorblock_vote as sbv
 
 logger = logging.getLogger('podcast.api')
 
@@ -212,6 +214,24 @@ def get_cleanup_stats():
     return json_response(get_database().get_cleanup_stats(**params))
 
 
+@api.route('/stats/downloads', methods=['GET'])
+@log_request
+def get_download_stats():
+    """Summary of episode download history; from/to select whole days of the `tz` zone (default UTC), inclusive."""
+    db = get_database()
+    params = _date_scope_params()
+    invalid = _invalid_date_param(params)
+    if invalid:
+        return error_response(_DATE_PARAM_ERROR.format(name=invalid), 400)
+    return json_response({
+        'enabled': db.get_setting_bool('download_history_enabled', True),
+        'retentionDays': resolve_download_history_retention_days(db),
+        **db.get_download_stats(
+            **params,
+            blocked_user_agents=resolve_jit_blocked_user_agents(db.get_setting('jit_blocked_user_agents'))),
+    })
+
+
 @api.route('/stats/adsieve', methods=['GET'])
 @log_request
 def get_adsieve_stats():
@@ -221,6 +241,19 @@ def get_adsieve_stats():
     return json_response({
         'consent': community_consent.get_consent(db), 'enabled': receiving, 'contributing': contributing,
         **db.get_community_stats(receiving, contributing),
+    })
+
+
+@api.route('/stats/sponsorblock', methods=['GET'])
+@log_request
+def get_sponsorblock_stats():
+    """What SponsorBlock did on this instance, from stored episode data only; sends nothing."""
+    db = get_database()
+    reason = sbv.block_reason(db)
+    return json_response({
+        'votingEnabled': reason is None,
+        'voteBlockReason': reason,
+        **db.get_sponsorblock_stats(),
     })
 
 

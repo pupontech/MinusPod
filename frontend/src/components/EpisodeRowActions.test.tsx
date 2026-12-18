@@ -132,9 +132,39 @@ describe('EpisodeRowActions: Re-detect ads', () => {
 
   it('disables Re-detect ads when the feed mode turns detection off', async () => {
     const user = userEvent.setup();
-    renderTrigger({ status: 'completed', hasBeenProcessed: true, processingMode: 'passthrough' });
+    renderTrigger({ status: 'completed', hasBeenProcessed: true, processingMode: 'skip_detection' });
     await user.click(triggerButton());
     expect((screen.getByRole('menuitem', { name: /Re-detect ads/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps Re-detect ads on a pass-through feed, where an explicit reprocess overrides it', async () => {
+    const user = userEvent.setup();
+    renderTrigger({ status: 'completed', hasBeenProcessed: true, processingMode: 'passthrough' });
+    await user.click(triggerButton());
+    const item = screen.getByRole('menuitem', { name: /Re-detect ads/ }) as HTMLButtonElement;
+    expect(item.disabled).toBe(false);
+  });
+
+  it('hides Re-detect ads when the row reports no saved transcript', async () => {
+    const user = userEvent.setup();
+    renderTrigger({ status: 'completed', hasBeenProcessed: true, transcriptAvailable: false });
+    await user.click(triggerButton());
+    expect(screen.queryByRole('menuitem', { name: /Re-detect ads/ })).toBeNull();
+    expect(screen.getByRole('menuitem', { name: /Full reprocess/ })).toBeTruthy();
+  });
+
+  it('offers Re-detect ads when the row reports a saved transcript', async () => {
+    const user = userEvent.setup();
+    renderTrigger({ status: 'completed', hasBeenProcessed: true, transcriptAvailable: true });
+    await user.click(triggerButton());
+    expect(screen.getByRole('menuitem', { name: /Re-detect ads/ })).toBeTruthy();
+  });
+
+  it('still offers Re-detect ads when the row does not carry the transcript flag', async () => {
+    const user = userEvent.setup();
+    renderTrigger({ status: 'completed', hasBeenProcessed: true });
+    await user.click(triggerButton());
+    expect(screen.getByRole('menuitem', { name: /Re-detect ads/ })).toBeTruthy();
   });
 
   it('does not offer Recut audio in the row menu', async () => {
@@ -332,7 +362,7 @@ describe('EpisodeRowActions: menu wording follows the feed type', () => {
     renderTrigger({ feedType: 'youtube' });
     await user.click(triggerButton());
     expect(screen.getByText('SponsorBlock marks + patterns')).toBeTruthy();
-    expect(screen.getByText('Marks, patterns + pass 1 LLM')).toBeTruthy();
+    expect(screen.getByText('Marks + AI, skip patterns')).toBeTruthy();
     expect(screen.queryByText('Use patterns + AI')).toBeNull();
   });
 

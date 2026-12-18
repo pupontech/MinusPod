@@ -1,10 +1,11 @@
 /** Component tests for the key toggle and regenerate controls in AuthenticatedFeedsSection.tsx. */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import AuthenticatedFeedsSection from './AuthenticatedFeedsSection';
 import type { Settings } from '../../api/types';
+import { SettingsSectionTargetContext } from '../../context/SettingsSectionTargetContext';
 
 const mockGetSettings = vi.fn();
 const mockUpdateSettings = vi.fn();
@@ -14,6 +15,12 @@ vi.mock('../../api/settings', () => ({
   getSettings: (...args: unknown[]) => mockGetSettings(...args),
   updateSettings: (...args: unknown[]) => mockUpdateSettings(...args),
   regenerateFeedKey: (...args: unknown[]) => mockRegenerateFeedKey(...args),
+}));
+
+const mockGetGpodder = vi.fn();
+vi.mock('../../api/gpodder', () => ({
+  GPODDER_QUERY_KEY: ['gpodderSettings'],
+  getGpodderSettings: (...args: unknown[]) => mockGetGpodder(...args),
 }));
 
 const mockRegenerateAllFeeds = vi.fn();
@@ -64,6 +71,7 @@ function renderSection() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockGetGpodder.mockResolvedValue({ enabled: false });
   mockUpdateSettings.mockResolvedValue({ message: 'ok' });
   mockRegenerateFeedKey.mockResolvedValue({ feedAuthKey: 'new-key' });
   mockRegenerateAllFeeds.mockResolvedValue({ message: 'ok', feedCount: 3 });
@@ -190,7 +198,7 @@ describe('AuthenticatedFeedsSection download history', () => {
     }));
     localStorage.setItem('settings-section-authenticated-feeds', 'true');
     renderSection();
-    expect(await screen.findByText(/Sends public client IPs to ipwho.is over HTTPS; off by default/)).toBeDefined();
+    expect(await screen.findByText(/Sends public client IPs to ipwho.is over HTTPS\./)).toBeDefined();
     await userEvent.click(screen.getByRole('switch', { name: 'Look up client locations' }));
     expect(mockUpdateSettings).toHaveBeenCalledWith({ downloadGeoLookupEnabled: true });
     const days = screen.getByLabelText('Keep history for (days)');
@@ -210,5 +218,87 @@ describe('AuthenticatedFeedsSection download history', () => {
     expect(screen.getByText(/Enter a whole number from 1 to 3650/)).toBeDefined();
     await userEvent.tab();
     expect(mockUpdateSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe('AuthenticatedFeedsSection gPodder warning', () => {
+  const warning = /gPodder sync is on\. Changing the feed key changes every feed URL/;
+
+  it('toggles without a confirm when gPodder sync is off', async () => {
+    mockGetSettings.mockResolvedValue(makeSettings());
+    renderSection();
+    await userEvent.click(await screen.findByRole('switch', { name: 'Require key in feed URLs' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mockUpdateSettings).toHaveBeenCalledWith({ feedAuthEnabled: true });
+  });
+
+  it('confirms the toggle when gPodder sync is on', async () => {
+    mockGetGpodder.mockResolvedValue({ enabled: true });
+    mockGetSettings.mockResolvedValue(makeSettings());
+    renderSection();
+    await vi.waitFor(() => expect(mockGetGpodder).toHaveBeenCalled());
+    await userEvent.click(await screen.findByRole('switch', { name: 'Require key in feed URLs' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(warning)).toBeDefined();
+    expect(mockUpdateSettings).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Require key' }));
+    expect(mockUpdateSettings).toHaveBeenCalledWith({ feedAuthEnabled: true });
+  });
+
+  it('adds the warning to the regenerate confirm only when gPodder sync is on', async () => {
+    mockGetGpodder.mockResolvedValue({ enabled: true });
+    mockGetSettings.mockResolvedValue(makeSettings({ feedAuthEnabled: { value: true, isDefault: false }, feedAuthKey: 'k' }));
+    renderSection();
+    await userEvent.click(await screen.findByRole('button', { name: 'Regenerate key' }));
+    expect(within(await screen.findByRole('dialog')).getByText(warning)).toBeDefined();
+  });
+
+  it('leaves the regenerate confirm unchanged when gPodder sync is off', async () => {
+    mockGetSettings.mockResolvedValue(makeSettings({ feedAuthEnabled: { value: true, isDefault: false }, feedAuthKey: 'k' }));
+    renderSection();
+    await userEvent.click(await screen.findByRole('button', { name: 'Regenerate key' }));
+    expect(within(await screen.findByRole('dialog')).queryByText(warning)).toBeNull();
+  });
+
+  it('confirms with the warning while the gPodder state is still loading', async () => {
+    mockGetGpodder.mockReturnValue(new Promise(() => {}));
+    mockGetSettings.mockResolvedValue(makeSettings());
+    renderSection();
+    await userEvent.click(await screen.findByRole('switch', { name: 'Require key in feed URLs' }));
+    expect(within(await screen.findByRole('dialog')).getByText(warning)).toBeDefined();
+    expect(mockUpdateSettings).not.toHaveBeenCalled();
+  });
+
+  it('proceeds without the warning when the gPodder query failed', async () => {
+    mockGetGpodder.mockRejectedValue(new Error('boom'));
+    mockGetSettings.mockResolvedValue(makeSettings());
+    renderSection();
+    await vi.waitFor(() => expect(mockGetGpodder).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    await userEvent.click(await screen.findByRole('switch', { name: 'Require key in feed URLs' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mockUpdateSettings).toHaveBeenCalledWith({ feedAuthEnabled: true });
+  });
+});
+
+describe('AuthenticatedFeedsSection deep link', () => {
+  it('opens and scrolls to the section for /settings#authenticated-feeds', async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    mockGetSettings.mockResolvedValue(makeSettings());
+    render(
+      <QueryClientProvider client={makeClient()}>
+        <SettingsSectionTargetContext.Provider value={{ id: 'authenticated-feeds', seq: 'k1' }}>
+          <AuthenticatedFeedsSection />
+        </SettingsSectionTargetContext.Provider>
+      </QueryClientProvider>,
+    );
+    const root = await waitFor(() => {
+      const el = document.getElementById('authenticated-feeds');
+      if (!el) throw new Error('section anchor missing');
+      return el;
+    });
+    await waitFor(() => expect(scroll.mock.contexts).toContain(root));
+    expect(await screen.findByRole('heading', { name: 'Download history' })).toBeDefined();
   });
 });

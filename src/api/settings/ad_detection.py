@@ -12,6 +12,8 @@ from api import (
     get_database,
 )
 from config import (
+    CUT_EDGE_CROSSFADE_MS_MAX, CUT_EDGE_CROSSFADE_MS_MIN,
+    CUT_EDGE_PAUSE_DROP_DB_MAX, CUT_EDGE_PAUSE_DROP_DB_MIN,
     HELD_WIDEN_MAX_SECONDS, RSS_REFRESH_MINUTES_MAX, RSS_REFRESH_MINUTES_MIN, global_hold_for_review, resolve_adaptive_refresh, resolve_refresh_floor_seconds,
     PRICING_OVERRIDE_OPTIONAL, PRICING_OVERRIDE_REQUIRED,
     ALLOWED_AUDIO_BITRATES, ALLOWED_AUDIO_ENCODER_COMPRESSION_LEVELS, AD_DETECTION_PARALLEL_WINDOWS_MIN,
@@ -33,10 +35,10 @@ from config import (
     EPISODE_LOG_LEVELS,
     EPISODE_LOG_RETENTION_DAYS_MIN, EPISODE_LOG_RETENTION_DAYS_MAX,
     DOWNLOAD_HISTORY_RETENTION_DAYS_MIN, DOWNLOAD_HISTORY_RETENTION_DAYS_MAX,
-    AUTO_PROCESS_MAX_AGE_ERROR,
-    valid_auto_process_max_age,
+    AUTO_PROCESS_MAX_AGE_ERROR, FEED_ADD_BACKFILL_COUNT_ERROR,
+    valid_auto_process_max_age, valid_feed_add_backfill_count,
     DORMANT_FEED_DAYS_MIN, DORMANT_FEED_DAYS_MAX,
-    MAX_LLM_WINDOW_AD_MIN, MAX_LLM_WINDOW_AD_MAX,
+    MAX_LLM_WINDOW_AD_MIN, MAX_LLM_WINDOW_AD_MAX, MAX_UNCORROBORATED_CUT_SHARE_MAX,
     USER_AGENT_MAX_LENGTH, validate_user_agent,
     resolve_segment_category_actions_map,
     valid_ad_chapter_title_format,
@@ -52,6 +54,7 @@ from database.settings import (
 LOCAL_PROCESSING_BOOL_FIELDS = (
     ('audioAnalysisEnabled', 'audio_analysis_enabled'),
     ('spliceEvidenceEnabled', 'splice_evidence_enabled'),
+    ('usePublisherAssets', 'use_publisher_assets'),
 )
 from user_agent import invalidate_cache as invalidate_user_agent_cache
 from rate_limit_hold import clear_holds_for_provider_change
@@ -199,6 +202,7 @@ def apply_settings_payload_in_transaction(db, data, *, allow_inactive_tunables=F
         _apply_ad_merge_fields,
         _apply_max_ad_duration_fields,
         _apply_max_llm_window_ad_field,
+        _apply_max_uncorroborated_cut_share_field,
         _apply_detection_tuning_fields,
         _apply_segment_category_actions,
         _apply_ad_chapter_fields,
@@ -340,7 +344,10 @@ def _validate_processing_defaults_payload(data):
     for payload_key, _setting_key in LOCAL_PROCESSING_BOOL_FIELDS:
         if payload_key in data and not isinstance(data[payload_key], bool):
             return f'{payload_key} must be a boolean', 400
-    for key in ('onlyExposeProcessedDefault', 'chaptersInNotes', 'reviewLinksInNotes', 'feedItunesBlock'):
+    if 'preciseCutEdges' in data and not isinstance(data['preciseCutEdges'], bool):
+        return 'preciseCutEdges must be a boolean', 400
+    for key in ('onlyExposeProcessedDefault', 'chaptersInNotes', 'reviewLinksInNotes',
+                'processingSummaryInNotes', 'feedItunesBlock'):
         if key in data and not isinstance(data[key], bool):
             return f'{key} must be a boolean', 400
     if 'differentialFetchMode' in data:
@@ -381,6 +388,8 @@ def _validate_processing_defaults_payload(data):
             return f'{key} must be a boolean', 400
     if 'autoProcessMaxAgeHours' in data and not valid_auto_process_max_age(data['autoProcessMaxAgeHours']):
         return f'autoProcessMaxAgeHours {AUTO_PROCESS_MAX_AGE_ERROR}', 400
+    if 'feedAddBackfillCount' in data and not valid_feed_add_backfill_count(data['feedAddBackfillCount']):
+        return f'feedAddBackfillCount {FEED_ADD_BACKFILL_COUNT_ERROR}', 400
     if 'downloadHistoryRetentionDays' in data:
         days = data['downloadHistoryRetentionDays']
         if (not isinstance(days, int) or isinstance(days, bool)
@@ -721,6 +730,11 @@ def _apply_processing_flags(db, data):
                        str(data['autoProcessMaxAgeHours']), is_default=False)
         logger.info(f"Updated auto-process max age to {data['autoProcessMaxAgeHours']} hours")
 
+    if 'feedAddBackfillCount' in data:
+        db.set_setting('feed_add_backfill_count',
+                       str(data['feedAddBackfillCount']), is_default=False)
+        logger.info(f"Updated add-feed backfill count to {data['feedAddBackfillCount']}")
+
     if 'maxFeedEpisodes' in data:
         try:
             max_ep = int(data['maxFeedEpisodes'])
@@ -869,6 +883,7 @@ def _apply_processing_flags(db, data):
                 logger.info("Generated feed auth key")
             value = 'true' if enabled else 'false'
             db.set_setting('feed_auth_enabled', value, is_default=False)
+            db.bump_gpodder_change()
             # Clear conditional-GET validators so the scheduled refresher
             # cannot 304-skip re-rendering served feeds with the new state.
             common.after_commit(db.clear_all_podcast_etags)
@@ -938,22 +953,29 @@ def _apply_processing_flags(db, data):
             return error_response('differentialFetchMode must be auto, on, or off', 400)
         db.set_setting('differential_fetch_mode', value, is_default=False)
 
+    notes_changed = False
     for key, setting in (('chaptersInNotes', 'chapters_in_notes'),
                          ('reviewLinksInNotes', 'review_links_in_notes'),
+                         ('processingSummaryInNotes', 'processing_summary_in_notes'),
                          ('feedItunesBlock', 'feed_itunes_block')):
         if key in data:
             value = 'true' if data[key] else 'false'
-            changed = db.get_setting_bool(setting, registry_default(setting) == 'true') != bool(data[key])
+            notes_changed |= db.get_setting_bool(setting, registry_default(setting) == 'true') != bool(data[key])
             db.set_setting(setting, value, is_default=False)
             logger.info(f"Updated {setting} to: {value}")
-            if changed:
-                # Re-render now (local feeds included); a scheduled refresh would 304-skip it.
-                common.after_commit(_rebuild_served_feeds)
+    if notes_changed:
+        # Re-render now (local feeds included); a scheduled refresh would 304-skip it.
+        common.after_commit(_rebuild_served_feeds)
 
     if 'omitTemperature' in data:
         value = 'true' if data['omitTemperature'] else 'false'
         db.set_setting('omit_temperature', value, is_default=False)
         logger.info(f"Updated omit_temperature to: {value}")
+
+    if 'preciseCutEdges' in data:
+        value = 'true' if data['preciseCutEdges'] else 'false'
+        db.set_setting('precise_cut_edges', value, is_default=False)
+        logger.info(f"Updated precise_cut_edges to: {value}")
 
     if 'llmJsonSchemaEnabled' in data:
         value = 'true' if data['llmJsonSchemaEnabled'] else 'false'
@@ -1472,6 +1494,9 @@ def validate_settings_payload(
     _value, issue = _max_llm_window_ad_value(data)
     if issue is not None:
         return issue
+    _value, issue = _max_uncorroborated_cut_share_value(data)
+    if issue is not None:
+        return issue
     issue = _validate_detection_tuning_payload(db, data)
     if issue is not None:
         return issue
@@ -1523,6 +1548,10 @@ def _apply_vad_gap_fields(db, data):
         enabled = coerce_bool_setting(data['vadGapDetectionEnabled'])
         db.set_setting('vad_gap_detection_enabled', 'true' if enabled else 'false', is_default=False)
         logger.info(f"Updated vad_gap_detection_enabled to: {enabled}")
+    if 'vadGapCutSpeechlessAdjacent' in data:
+        cut = data['vadGapCutSpeechlessAdjacent']
+        db.set_setting('vad_gap_cut_speechless_adjacent', 'true' if cut else 'false', is_default=False)
+        logger.info(f"Updated vad_gap_cut_speechless_adjacent to: {cut}")
     for db_key, value in writes:
         db.set_setting(db_key, str(value), is_default=False)
         logger.info(f"Updated {db_key} to: {value}")
@@ -1567,6 +1596,8 @@ def _validate_whisper_device_payload(data):
 
 
 def _validate_vad_gap_payload(data):
+    if 'vadGapCutSpeechlessAdjacent' in data and not isinstance(data['vadGapCutSpeechlessAdjacent'], bool):
+        return 'vadGapCutSpeechlessAdjacent must be a boolean', 400
     _writes, issue = _vad_gap_writes(data)
     return issue
 
@@ -1670,6 +1701,26 @@ def _apply_max_llm_window_ad_field(db, data):
     return None
 
 
+def _max_uncorroborated_cut_share_value(data):
+    if 'maxUncorroboratedCutShare' not in data:
+        return None, None
+    raw = data['maxUncorroboratedCutShare']
+    if isinstance(raw, bool):
+        return None, ('maxUncorroboratedCutShare must be a number', 400)
+    return _float_in_range('maxUncorroboratedCutShare', raw, 0, MAX_UNCORROBORATED_CUT_SHARE_MAX)
+
+
+def _apply_max_uncorroborated_cut_share_field(db, data):
+    value, issue = _max_uncorroborated_cut_share_value(data)
+    if issue is not None:
+        return error_response(*issue)
+    if value is None:
+        return None
+    db.set_setting('max_uncorroborated_cut_share', str(value), is_default=False)
+    logger.info(f"Updated max_uncorroborated_cut_share to: {value}")
+    return None
+
+
 def _validate_max_ad_duration_payload(db, data):
     _writes, issue = _max_ad_duration_values(db, data)
     return issue
@@ -1731,6 +1782,7 @@ def _audio_cue_writes(db, data):
         ('audioCueSnapConfidence', 'audio_cue_snap_confidence', 0.0, 1.0),
         ('audioCueSnapLeadSeconds', 'audio_cue_snap_lead_seconds', 0.5, 30.0),
         ('audioCueSnapLagSeconds', 'audio_cue_snap_lag_seconds', 0.5, 30.0),
+        ('audioCueBlockReachSeconds', 'audio_cue_block_reach_seconds', 0.0, 600.0),
         ('audioCueCaptureMinSeconds', 'audio_cue_capture_min_seconds', 0.05, 10.0),
         ('audioCueCaptureMaxSeconds', 'audio_cue_capture_max_seconds', 0.05, 30.0),
         ('audioCueCaptureMaxIntroSeconds', 'audio_cue_capture_max_intro_seconds', 0.05, 120.0),
@@ -1796,6 +1848,8 @@ def _detection_tuning_writes(db, data):
         ('differentialMeasuredCorrMax', 'differential_measured_corr_max', 0.0, 1.0),
         ('differentialHoldMinSeconds', 'differential_hold_min_seconds', 0.0, 120.0),
         ('heldWidenSeconds', 'held_widen_seconds', 0.0, HELD_WIDEN_MAX_SECONDS),
+        ('cutEdgePauseDropDb', 'cut_edge_pause_drop_db', CUT_EDGE_PAUSE_DROP_DB_MIN, CUT_EDGE_PAUSE_DROP_DB_MAX),
+        ('cutEdgeCrossfadeMs', 'cut_edge_crossfade_ms', CUT_EDGE_CROSSFADE_MS_MIN, CUT_EDGE_CROSSFADE_MS_MAX),
     ):
         if field_name not in data:
             continue

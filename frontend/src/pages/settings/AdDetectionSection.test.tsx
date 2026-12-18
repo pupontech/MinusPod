@@ -20,6 +20,7 @@ interface TunablesState {
   maxAdDurationSeconds: number;
   maxAdDurationConfirmedSeconds: number;
   maxLlmWindowAdSeconds: number;
+  maxUncorroboratedCutShare: number;
   verificationMissHoldMinConfidence: number;
   verificationMissAutocutMinConfidence: number;
   learningMinConfidence: number;
@@ -32,6 +33,7 @@ interface TunablesState {
   spliceVetoEnabled: boolean;
   audioAnalysisEnabled: boolean;
   spliceEvidenceEnabled: boolean;
+  vadGapCutSpeechlessAdjacent: boolean;
   transcriptDifferentialEnabled: boolean;
 }
 
@@ -43,6 +45,7 @@ function defaultState(): TunablesState {
     maxAdDurationSeconds: 300,
     maxAdDurationConfirmedSeconds: 900,
     maxLlmWindowAdSeconds: 420,
+    maxUncorroboratedCutShare: 50,
     verificationMissHoldMinConfidence: 0.6,
     verificationMissAutocutMinConfidence: 0,
     learningMinConfidence: 0.85,
@@ -55,6 +58,7 @@ function defaultState(): TunablesState {
     spliceVetoEnabled: true,
     audioAnalysisEnabled: true,
     spliceEvidenceEnabled: true,
+    vadGapCutSpeechlessAdjacent: false,
     transcriptDifferentialEnabled: true,
   };
 }
@@ -84,6 +88,8 @@ function Harness({ onCommit, llmEnabled = true }: { onCommit: (payload: Tunables
         onMaxAdDurationConfirmedSecondsChange={patch('maxAdDurationConfirmedSeconds')}
         maxLlmWindowAdSeconds={state.maxLlmWindowAdSeconds}
         onMaxLlmWindowAdSecondsChange={patch('maxLlmWindowAdSeconds')}
+        maxUncorroboratedCutShare={state.maxUncorroboratedCutShare}
+        onMaxUncorroboratedCutShareChange={patch('maxUncorroboratedCutShare')}
         verificationMissHoldMinConfidence={state.verificationMissHoldMinConfidence}
         onVerificationMissHoldMinConfidenceChange={patch('verificationMissHoldMinConfidence')}
         verificationMissAutocutMinConfidence={state.verificationMissAutocutMinConfidence}
@@ -110,6 +116,8 @@ function Harness({ onCommit, llmEnabled = true }: { onCommit: (payload: Tunables
         onAudioAnalysisEnabledChange={patch('audioAnalysisEnabled')}
         spliceEvidenceEnabled={state.spliceEvidenceEnabled}
         onSpliceEvidenceEnabledChange={patch('spliceEvidenceEnabled')}
+        vadGapCutSpeechlessAdjacent={state.vadGapCutSpeechlessAdjacent}
+        onVadGapCutSpeechlessAdjacentChange={patch('vadGapCutSpeechlessAdjacent')}
         transcriptDifferentialEnabled={state.transcriptDifferentialEnabled}
         onTranscriptDifferentialEnabledChange={patch('transcriptDifferentialEnabled')}
       />
@@ -212,6 +220,25 @@ describe.each([
   });
 });
 
+describe('AdDetectionSection: speech-free gap toggle', () => {
+  const NAME = 'Cut speech-free gaps next to ads';
+
+  it('is off by default', () => {
+    render(<Harness onCommit={() => {}} />);
+    expect(screen.getByRole('switch', { name: NAME }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByText('When a stretch with no speech, usually music, touches an ad, cut it with the ad. Off keeps it.')).toBeDefined();
+  });
+
+  it('switches on and reports the change to the parent', async () => {
+    let committed: TunablesState | null = null;
+    render(<Harness onCommit={(payload) => { committed = payload; }} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('switch', { name: NAME }));
+    await user.click(screen.getByText('Commit'));
+    expect(committed!.vadGapCutSpeechlessAdjacent).toBe(true);
+  });
+});
+
 describe('AdDetectionSection: upstream transcript toggle', () => {
   const NAME = 'Compare with the publisher transcript';
 
@@ -297,6 +324,7 @@ describe('AdDetectionSection: commit fires the batched save payload with camelCa
       maxAdDurationSeconds: 300,
       maxAdDurationConfirmedSeconds: 900,
       maxLlmWindowAdSeconds: 420,
+      maxUncorroboratedCutShare: 50,
       verificationMissHoldMinConfidence: 0.7,
       verificationMissAutocutMinConfidence: 0.8,
       learningMinConfidence: 0.9,
@@ -309,6 +337,7 @@ describe('AdDetectionSection: commit fires the batched save payload with camelCa
       spliceVetoEnabled: true,
       audioAnalysisEnabled: true,
       spliceEvidenceEnabled: true,
+      vadGapCutSpeechlessAdjacent: false,
       transcriptDifferentialEnabled: true,
     });
   });
@@ -360,6 +389,28 @@ describe('AdDetectionSection: typing a value into the ad-length fields', () => {
   });
 });
 
+describe('AdDetectionSection: cut share limit', () => {
+  it('commits the limit, clamps it to 0 to 100 and accepts 0 to disable', async () => {
+    let committed: TunablesState | null = null;
+    render(<Harness onCommit={(payload) => { committed = payload; }} />);
+    const user = userEvent.setup();
+
+    const field = screen.getByLabelText('Cut share limit (% of episode)');
+    expect((field as HTMLInputElement).value).toBe('50');
+    await user.clear(field);
+    await user.type(field, '250');
+    field.blur();
+    await user.click(screen.getByRole('button', { name: 'Commit' }));
+    expect(committed!.maxUncorroboratedCutShare).toBe(100);
+
+    await user.clear(field);
+    await user.type(field, '0');
+    field.blur();
+    await user.click(screen.getByRole('button', { name: 'Commit' }));
+    expect(committed!.maxUncorroboratedCutShare).toBe(0);
+  });
+});
+
 describe('AdDetectionSection: LLM provider None', () => {
   it('disables the model-only controls with the reason', () => {
     render(<Harness onCommit={() => {}} llmEnabled={false} />);
@@ -387,8 +438,8 @@ describe('AdDetectionSection: hold for review toggle', () => {
     render(<Harness onCommit={() => {}} />);
     const sw = screen.getByRole('switch', { name: 'Hold uncertain detections for review' });
     expect(sw.getAttribute('aria-checked')).toBe('false');
-    expect(screen.getByText(/uncertain detections wait in Ad review and stay in the audio until you approve them/)).toBeTruthy();
-    expect(screen.getByText(/they are left in and listed as Not cut, and a long ad the model is confident about is cut instead of held/)).toBeTruthy();
+    expect(screen.getByText(/Uncertain detections stay in the audio and wait in Ad review for approval/)).toBeTruthy();
+    expect(screen.getByText(/they are listed as Not cut/)).toBeTruthy();
   });
 
   it('turns on when clicked and is not gated by the LLM provider', async () => {
