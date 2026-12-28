@@ -829,6 +829,7 @@ class EpisodeMixin:
             'transcript_text': 'transcript_text', 'transcript_source': 'transcript_source',
             'original_segments': 'original_segments_json',
             'upstream_transcript': 'upstream_transcript_json',
+            'generated_show_notes': 'generated_show_notes',
         }
         json_keys = ('final_segments', 'chapters', 'applied_cuts',
                      'original_segments', 'upstream_transcript')
@@ -853,8 +854,8 @@ class EpisodeMixin:
             """INSERT INTO episode_details
                (episode_id, final_segments_json, chapters_json, applied_cuts_json,
                 transcript_vtt, transcript_text, transcript_source,
-                original_segments_json, upstream_transcript_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                original_segments_json, upstream_transcript_json, generated_show_notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(episode_id) DO UPDATE SET
                final_segments_json = CASE WHEN ? THEN excluded.final_segments_json ELSE final_segments_json END,
                chapters_json = CASE WHEN ? THEN excluded.chapters_json ELSE chapters_json END,
@@ -863,10 +864,51 @@ class EpisodeMixin:
                transcript_text = CASE WHEN ? THEN excluded.transcript_text ELSE transcript_text END,
                transcript_source = CASE WHEN ? THEN excluded.transcript_source ELSE transcript_source END,
                original_segments_json = CASE WHEN ? THEN excluded.original_segments_json ELSE original_segments_json END,
-               upstream_transcript_json = CASE WHEN ? THEN excluded.upstream_transcript_json ELSE upstream_transcript_json END""",
+               upstream_transcript_json = CASE WHEN ? THEN excluded.upstream_transcript_json ELSE upstream_transcript_json END,
+               generated_show_notes = CASE WHEN ? THEN excluded.generated_show_notes ELSE generated_show_notes END""",
             (identifier, *values, *present),
         )
         conn.commit()
+
+    def save_generated_show_notes(self, slug: str, episode_id: str, html: str | None) -> bool:
+        """Persist generated HTML show notes for one episode."""
+        db_episode_id = self._get_episode_db_id(slug, episode_id)
+        if db_episode_id is None:
+            return False
+        conn = self.get_connection()
+        conn.execute(
+            """INSERT INTO episode_details (episode_id, generated_show_notes)
+               VALUES (?, ?)
+               ON CONFLICT(episode_id) DO UPDATE
+               SET generated_show_notes = excluded.generated_show_notes""",
+            (db_episode_id, html),
+        )
+        conn.commit()
+        return True
+
+    def get_generated_show_notes(self, slug: str, episode_id: str) -> str | None:
+        """Return stored generated HTML show notes for one episode, or None."""
+        db_episode_id = self._get_episode_db_id(slug, episode_id)
+        if db_episode_id is None:
+            return None
+        row = self.get_connection().execute(
+            "SELECT generated_show_notes FROM episode_details WHERE episode_id = ?",
+            (db_episode_id,),
+        ).fetchone()
+        return row['generated_show_notes'] if row else None
+
+    def get_generated_show_notes_for_feed(self, podcast_id: int) -> dict[str, str]:
+        """Return {episode_id: generated_show_notes} for processed episodes in a feed."""
+        rows = self.get_connection().execute(
+            """SELECT e.episode_id, ed.generated_show_notes
+               FROM episodes e
+               JOIN episode_details ed ON ed.episode_id = e.id
+               WHERE e.podcast_id = ?
+                 AND ed.generated_show_notes IS NOT NULL
+                 AND ed.generated_show_notes != ''""",
+            (podcast_id,),
+        ).fetchall()
+        return {row['episode_id']: row['generated_show_notes'] for row in rows}
 
     def save_final_segments(self, slug: str, episode_id: str, segments: list[dict]):
         """Save final (post-cut) segments as JSON. Overwrites on reprocess."""

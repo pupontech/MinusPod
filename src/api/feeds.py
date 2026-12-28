@@ -948,6 +948,7 @@ def _podcast_base_json(podcast, feed_url, db, global_actions=None) -> dict:
         'p20': _deserialize_p20_channel(podcast.get('p20_channel_json')),
         'detectionMode': podcast.get('detection_mode'),
         'chaptersMode': podcast.get('chapters_mode'),
+        'showNotesMode': podcast.get('show_notes_mode'),
         'showNotesChapters': resolve_show_notes_chapters(podcast),
         'differentialFetchMode': (
             podcast.get('differential_fetch_mode')
@@ -2249,6 +2250,12 @@ def update_feed(slug):
             if chapters_error:
                 return error_response(chapters_error, 400)
         updates['chapters_mode'] = chapters_val
+
+    if 'showNotesMode' in data:
+        notes_val, notes_err = _normalize_chapters_mode(data['showNotesMode'])
+        if notes_err:
+            return error_response(notes_err.replace('chaptersMode', 'showNotesMode'), 400)
+        updates['show_notes_mode'] = notes_val
 
     if 'showNotesChapters' in data:
         if not isinstance(data['showNotesChapters'], bool):

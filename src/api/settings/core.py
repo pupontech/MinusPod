@@ -123,6 +123,8 @@ def _build_settings_payload():
     chapters_enabled = chapters_value.lower() in ('true', '1', 'yes')
     chapters_mode = common._setting_value(
         settings, 'chapters_mode', registry_default('chapters_mode'))
+    show_notes_mode = common._setting_value(
+        settings, 'show_notes_mode', registry_default('show_notes_mode'))
     queue_order = common._setting_value(
         settings, 'queue_order', registry_default('queue_order'))
     skip_second_pass = coerce_bool_setting(common._setting_value(
@@ -698,6 +700,7 @@ def _build_settings_payload():
         'vttTranscriptsEnabled': _sv('vtt_transcripts_enabled', vtt_enabled),
         'chaptersEnabled': _sv('chapters_enabled', chapters_enabled),
         'chaptersMode': _sv('chapters_mode', chapters_mode),
+        'showNotesMode': _sv('show_notes_mode', show_notes_mode),
         'chaptersInNotes': _sv('chapters_in_notes', chapters_in_notes),
         'reasoningFallbackLevel': _sv(
             'reasoning_fallback_level', _display_setting(settings, 'reasoning_fallback_level')),

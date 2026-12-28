@@ -94,6 +94,8 @@ TABLE_DDL['podcasts'] = """CREATE TABLE IF NOT EXISTS podcasts (
     description_override TEXT,
     detection_notes TEXT,
     chapter_notes TEXT,
+    -- Per-feed show-notes generation mode ('auto'/'generate'/'off'); NULL inherits global.
+    show_notes_mode TEXT,
     -- Description timestamps become the chapters (NULL/1 = on, 0 = off).
     show_notes_chapters INTEGER,
     detection_mode TEXT,
@@ -306,6 +308,8 @@ TABLE_DDL['episode_details'] = """CREATE TABLE IF NOT EXISTS episode_details (
     upstream_transcript_json TEXT,
     -- NULL = MinusPod's own Whisper transcript; 'upstream' = imported from the publisher feed.
     transcript_source TEXT,
+    -- LLM-generated HTML show notes for missing/thin publisher descriptions.
+    generated_show_notes TEXT,
     created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
 )"""

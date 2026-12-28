@@ -181,21 +181,25 @@ def _append_local_episode_item(lines: list, slug: str, ep: dict, base: str,
                                has_chapters: bool | None = None,
                                review_links: bool = False,
                                applied_cuts: dict[str, str] | None = None,
-                               replacement_duration: float = 0.0) -> None:
+                               replacement_duration: float = 0.0,
+                               generated_show_notes: dict[str, str] | None = None) -> None:
     ep_id = ep['episode_id']
     item_json = _load_json_dict(ep.get('p20_item_json'))
     cuts = (applied_cuts or {}).get(ep_id)
     notes = chapter_notes.get(ep_id)
+    gen_notes = (generated_show_notes or {}).get(ep_id)
     description = item_body_html(
         ep.get('description'), slug=slug, episode_id=ep_id, cuts=cuts, notes=notes,
-        replacement_duration=replacement_duration, review_links=review_links)
+        replacement_duration=replacement_duration, review_links=review_links,
+        generated_show_notes=gen_notes)
 
     lines.append('<item>')
     lines.append(f'  <title>{rss_parser._escape_xml(title_prefix + (ep.get("title") or ""))}</title>')
     lines.append(f'  <description><![CDATA[{rss_parser._escape_cdata(description)}]]></description>')
     content_line = content_encoded_line(
         ep.get('content_encoded'), slug=slug, episode_id=ep_id, cuts=cuts, notes=notes,
-        replacement_duration=replacement_duration, review_links=review_links)
+        replacement_duration=replacement_duration, review_links=review_links,
+        generated_show_notes=gen_notes)
     if content_line:
         lines.append(content_line)
     lines.append(f'  <guid isPermaLink="false">{ep_id}</guid>')
@@ -255,6 +259,7 @@ def build_local_feed_xml(podcast: dict, episodes: list[dict], *, storage, db,
     slug = podcast['slug']
     base = rss_parser._resolved_base_url()
     chapters, applied_cuts, podcasting2_flags = db.get_feed_render_details(podcast['id'])
+    generated_show_notes = db.get_generated_show_notes_for_feed(podcast['id'])
     chapter_notes = chapter_notes_for(db, podcast, chapters)
     review_links = resolve_review_links_in_notes(db, podcast)
     feed_auth_key = active_feed_key(db)
@@ -323,7 +328,8 @@ def build_local_feed_xml(podcast: dict, episodes: list[dict], *, storage, db,
                                    chapter_notes=chapter_notes, review_links=review_links,
                                    has_transcript=has_transcript, has_chapters=has_chapters,
                                    applied_cuts=applied_cuts,
-                                   replacement_duration=replacement_duration)
+                                   replacement_duration=replacement_duration,
+                                   generated_show_notes=generated_show_notes)
 
     lines.append('</channel>')
     lines.append('</rss>')

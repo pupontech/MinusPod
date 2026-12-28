@@ -50,11 +50,16 @@ def append_chapters(description, chapters_json) -> str:
     return '\n\n'.join(p for p in parts if p)
 
 
-def compose_item_description(description, cuts_json, chapters_json, *, replacement_duration) -> str:
-    """Remap description timestamps onto the post-cut timeline, then append the chapter list.
+def compose_item_description(description, cuts_json, chapters_json, *,
+                             replacement_duration, generated_show_notes=None) -> str:
+    """Remap description timestamps onto the post-cut timeline, append any generated
+    show notes (already on the post-cut timeline), then append the chapter list.
 
     cuts_json is the raw applied_cuts_json string, parsed only when a token could shift."""
     if cuts_json and has_chapter_timestamp(description):
         description = remap_description_timestamps(
             description, parse_applied_cuts(cuts_json), replacement_duration=replacement_duration)
+    if generated_show_notes:
+        from show_notes_generator import compose_generated_show_notes
+        description = compose_generated_show_notes(description, generated_show_notes)
     return append_chapters(description, chapters_json)

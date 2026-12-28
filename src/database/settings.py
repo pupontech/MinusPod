@@ -674,6 +674,9 @@ SETTINGS_REGISTRY: dict[str, SettingSpec] = {
     'chapters_mode': SettingSpec(
         default='auto', seeded=True, in_ad_reset=True,
         payload_key='chaptersMode', validator=_one_of('auto', 'generate', 'off')),
+    'show_notes_mode': SettingSpec(
+        default='off', seeded=True, in_ad_reset=True,
+        payload_key='showNotesMode', validator=_one_of('auto', 'generate', 'off')),
     'chapters_in_notes': SettingSpec(
         default='false', seeded=True, in_ad_reset=True,
         payload_key='chaptersInNotes', payload_kind='bool'),

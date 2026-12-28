@@ -1216,6 +1216,24 @@ def resolve_chapters_mode(podcast_row, db=None):
     return CHAPTERS_MODE_AUTO if mode == CHAPTERS_MODE_GENERATE and llm_disabled() else mode
 
 
+SHOW_NOTES_MODE_OFF = 'off'
+SHOW_NOTES_MODE_AUTO = 'auto'
+SHOW_NOTES_MODE_GENERATE = 'generate'
+VALID_SHOW_NOTES_MODES = frozenset({
+    SHOW_NOTES_MODE_OFF, SHOW_NOTES_MODE_AUTO, SHOW_NOTES_MODE_GENERATE,
+})
+
+
+def resolve_show_notes_mode(podcast_row, db=None):
+    """Resolve the feed show-notes mode ('off'/'auto'/'generate'), falling back to global."""
+    from llm_client import llm_disabled  # late: llm_client imports config
+    mode = (podcast_row or {}).get('show_notes_mode')
+    if mode not in VALID_SHOW_NOTES_MODES:
+        global_mode = db.get_setting('show_notes_mode') if db else None
+        mode = global_mode if global_mode in VALID_SHOW_NOTES_MODES else SHOW_NOTES_MODE_OFF
+    return SHOW_NOTES_MODE_OFF if llm_disabled() else mode
+
+
 def resolve_show_notes_chapters(podcast_row) -> bool:
     """Whether description timestamps become the feed's chapters; NULL means on."""
     value = (podcast_row or {}).get('show_notes_chapters')

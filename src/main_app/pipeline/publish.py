@@ -505,6 +505,49 @@ def rebuild_ad_chapters(slug, episode_id, markers, episode=None, *,
         return False
 
 
+def _maybe_generate_show_notes(slug, episode_id, final_segments, episode_description,
+                               podcast_name, episode_title, podcast_row,
+                               pending_assets):
+    """Optionally generate HTML show notes from the post-cut transcript and chapters."""
+    from config import SHOW_NOTES_MODE_AUTO, SHOW_NOTES_MODE_GENERATE, resolve_show_notes_mode
+    from show_notes_generator import ShowNotesGenerator, needs_generated_show_notes
+
+    if podcast_row is None:
+        podcast_row = db.get_podcast_by_slug(slug)
+    mode = resolve_show_notes_mode(podcast_row, db=db)
+    if mode not in (SHOW_NOTES_MODE_AUTO, SHOW_NOTES_MODE_GENERATE):
+        return
+    ep_row = db.get_episode(slug, episode_id) or {}
+    content_encoded = ep_row.get('content_encoded')
+    if mode == SHOW_NOTES_MODE_AUTO and not needs_generated_show_notes(
+            episode_description, content_encoded):
+        return
+    try:
+        html = ShowNotesGenerator().generate_show_notes(
+            final_segments,
+            podcast_name=podcast_name,
+            episode_title=episode_title,
+            episode_description=episode_description,
+            chapters=pending_assets.get('chapters'),
+            slug=slug,
+            episode_id=episode_id,
+        )
+        if html:
+            pending_assets['generated_show_notes'] = html
+            audio_logger.info(f"[{slug}:{episode_id}] Generated HTML show notes ({len(html)} chars)")
+    except ProviderRateLimitedError as e:
+        try:
+            hold_queue_for_provider_limit(
+                db, e, slug=slug, episode_id=episode_id,
+                podcast_name=podcast_name, phase='chapters')
+        except Exception:
+            audio_logger.exception(f"[{slug}:{episode_id}] Failed to record rate-limit hold for show notes")
+    except (ProviderAccountChangedError, ProcessingCancelled, ProcessingOwnershipLost):
+        raise
+    except Exception as e:
+        audio_logger.warning(f"[{slug}:{episode_id}] Show notes generation failed: {e}")
+
+
 def _generate_assets(slug, episode_id, segments, all_cuts, episode_description,
                       podcast_name, episode_title, regenerate_chapters=True,
                       audio_path=None, audio_duration=None,
@@ -583,6 +626,9 @@ def _generate_assets(slug, episode_id, segments, all_cuts, episode_description,
                     chapters_mode = resolve_chapters_mode(podcast_row, db=db)
                     if chapters_mode == CHAPTERS_MODE_OFF:
                         audio_logger.info(f"[{slug}:{episode_id}] Chapters mode 'off'; skipping chapter step")
+                        _maybe_generate_show_notes(
+                            slug, episode_id, final_segments, episode_description,
+                            podcast_name, episode_title, podcast_row, pending_assets)
                         return
                     ad_config = resolve_ad_chapter_config(db, podcast_row)
                     # 'auto' probes the PROCESSED file: the ffmpeg cut step already
@@ -740,6 +786,10 @@ def _generate_assets(slug, episode_id, segments, all_cuts, episode_description,
                             slug, episode_id, chapters or {'version': '1.2.0'}, merged,
                             all_cuts, audio_path, audio_duration, True,
                             f"Generated {len(topic)} chapters", pending_assets=pending_assets)
+        if regenerate_chapters:
+            _maybe_generate_show_notes(
+                slug, episode_id, final_segments, episode_description,
+                podcast_name, episode_title, podcast_row, pending_assets)
     except (ProviderAccountChangedError, ProcessingCancelled, ProcessingOwnershipLost, ChapterTagError):
         publish_assets = False
         raise

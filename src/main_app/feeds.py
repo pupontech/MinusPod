@@ -967,6 +967,7 @@ def _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
     # even though the stored key is retained for re-enable.
     feed_auth_key = active_feed_key(db)
     chapters, applied_cuts, podcasting2_flags = db.get_feed_render_details(podcast['id'])
+    generated_show_notes = db.get_generated_show_notes_for_feed(podcast['id'])
     chapter_notes = chapter_notes_for(db, podcast, chapters)
     itunes_block = feed_itunes_block_enabled(db)
     # Hide applies both title and duration exclusions to served RSS.
@@ -987,7 +988,8 @@ def _build_and_save_served_rss(slug, feed_content, parsed_feed, podcast):
                                           applied_cuts=applied_cuts,
                                           review_link_ids=review_link_ids,
                                           itunes_block=itunes_block,
-                                          podcasting2_flags=podcasting2_flags)
+                                          podcasting2_flags=podcasting2_flags,
+                                          generated_show_notes=generated_show_notes)
     storage.save_rss(slug, modified_rss)
     db.update_podcast(slug, last_checked_at=utc_now_iso())
     # A re-render means the upstream feed moved, so any episode lookups

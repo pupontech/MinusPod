@@ -909,6 +909,13 @@ def _apply_processing_flags(db, data):
         db.set_setting('chapters_mode', value,
                        is_default=value == registry_default('chapters_mode'))
 
+    if 'showNotesMode' in data:
+        value = str(data['showNotesMode'] or '').strip().lower()
+        if value not in ('auto', 'generate', 'off'):
+            return error_response('showNotesMode must be auto, generate, or off', 400)
+        db.set_setting('show_notes_mode', value,
+                       is_default=value == registry_default('show_notes_mode'))
+
     for payload_key, (setting_key, allowed) in ENUM_SETTING_FIELDS.items():
         if payload_key in data:
             value = str(data[payload_key] or '').strip().lower()

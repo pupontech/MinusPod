@@ -666,6 +666,7 @@ class SchemaMixin(DeferredUpgradeMixin):
             # Upstream transcript differential result (2.98.0)
             ('upstream_transcript_json', 'TEXT'),
             ('transcript_source', 'TEXT'),
+            ('generated_show_notes', 'TEXT'),
         ]
         for col, definition in details_migrations:
             self._add_column_if_missing(conn, 'episode_details', col, definition, det_cols)
@@ -750,6 +751,8 @@ class SchemaMixin(DeferredUpgradeMixin):
             ('skip_ad_detection', 'INTEGER'),
             # Per-feed chapter mode (#560)
             ('chapters_mode', 'TEXT'),
+            # Per-feed show-notes generation mode
+            ('show_notes_mode', 'TEXT'),
             # Chapter list in served descriptions (#720)
             ('chapters_in_notes', 'TEXT'),
             # Review links in served descriptions
